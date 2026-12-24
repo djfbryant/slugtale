@@ -1,9 +1,9 @@
 
 use crate::{
-    engine_that_can_run, AppleSpeechProvider, AsrError, DiagnosticEvent, DiagnosticSink,
-    EngineAvailability, ErasedTranscriptionTimingLog, LocalModelManager, LocalModelRef,
-    LocalWhisperRuntime, ParakeetProvider, PhononProvider, SecondOpinionCoordinator,
-    SecondOpinionMode, SecondOpinionRouter, Settings, SharedDiagnosticLog, TranscriptionEngine,
+    engine_that_can_run, AppleSpeechProvider, AsrError, DiagnosticEvent, EngineAvailability,
+    LocalModelManager, LocalModelRef, LocalWhisperRuntime, ParakeetProvider, PhononProvider,
+    SecondOpinionCoordinator, SecondOpinionMode, SecondOpinionRouter, Settings,
+    SharedDiagnosticLog, SharedTranscriptionTimingLog, TranscriptionEngine,
     TranscriptionProvider, TranscriptionTiming, WhisperRuntimeCache, WhisperTranscriptionProvider,
 };
 use std::path::PathBuf;
@@ -111,6 +111,20 @@ impl TranscriptionEngineCatalogue {
             expected_generation,
             provider,
         })
+    }
+
+    /// Why the engine the Settings name cannot run, when it cannot and
+    /// dictation will fall back to another engine.
+    pub fn preferred_engine_unavailable(&self, settings: &Settings) -> Option<String> {
+        self.provider(settings, settings.primary_engine)
+            .map(|provider| provider.availability())
+            .map_or(
+                Some("not built into this app".to_string()),
+                |availability| match availability {
+                    EngineAvailability::Available => None,
+                    EngineAvailability::Unavailable(reason) => Some(reason.to_string()),
+                },
+            )
     }
 
     pub fn begin_primary_warm_up(&self, settings: &Settings) -> Option<EngineWarmUp> {
@@ -237,23 +251,20 @@ impl TranscriptionEngineCatalogue {
                             primary.clone(),
                             second,
                             SecondOpinionMode::Automatic,
+                            coordinator,
                         )
-                        .with_coordinator(coordinator)
                     })
                     .unwrap_or_else(|| SecondOpinionRouter::single(primary))
             }
         })
     }
 
-    pub fn dictation_stack<S>(
+    pub fn dictation_stack(
         &self,
         settings: &Settings,
-        log: SharedDiagnosticLog<S>,
-        timing_log: ErasedTranscriptionTimingLog,
-    ) -> Result<DictationStack<S>, AsrError>
-    where
-        S: DiagnosticSink + Send + Sync + 'static,
-    {
+        log: SharedDiagnosticLog,
+        timing_log: SharedTranscriptionTimingLog,
+    ) -> Result<DictationStack, AsrError> {
         Ok(DictationStack::new(self.router(settings)?, log, timing_log))
     }
 
@@ -297,6 +308,10 @@ impl EngineWarmUp {
         self.generation.load(std::sync::atomic::Ordering::SeqCst) != self.expected_generation
     }
 
+    pub fn generation(&self) -> (Arc<std::sync::atomic::AtomicU64>, u64) {
+        (Arc::clone(&self.generation), self.expected_generation)
+    }
+
     /// Warm the engine unless a newer request superseded this one. Safe to run
     /// next to shutdown: providers check their own shutdown flags under the
     /// same locks that teardown uses, so a late warm-up cannot resurrect a
@@ -309,19 +324,16 @@ impl EngineWarmUp {
     }
 }
 
-pub struct DictationStack<S> {
+pub struct DictationStack {
     router: SecondOpinionRouter,
-    log: SharedDiagnosticLog<S>,
+    log: SharedDiagnosticLog,
 }
 
-impl<S> DictationStack<S>
-where
-    S: DiagnosticSink + Send + Sync + 'static,
-{
+impl DictationStack {
     pub(crate) fn new(
         router: SecondOpinionRouter,
-        log: SharedDiagnosticLog<S>,
-        timing_log: ErasedTranscriptionTimingLog,
+        log: SharedDiagnosticLog,
+        timing_log: SharedTranscriptionTimingLog,
     ) -> Self {
         let routing_log = log.clone();
         let router = router.observing(move |routing| {
@@ -332,10 +344,7 @@ where
     }
 }
 
-impl<S> crate::AsrRuntime for DictationStack<S>
-where
-    S: DiagnosticSink,
-{
+impl crate::AsrRuntime for DictationStack {
     /// Report how the transcription went, never what it said (ADR-0019), and
     /// hand the result back exactly as the router produced it.
     fn transcribe(
@@ -626,6 +635,95 @@ mod tests {
         assert_eq!(selected.unwrap().engine(), TranscriptionEngine::Parakeet);
     }
 
+    #[test]
+    fn the_whisper_fallback_engages_only_when_no_engine_can_run() {
+        let whisper: Arc<dyn TranscriptionProvider> =
+            Arc::new(FakeProvider(TranscriptionEngine::Whisper));
+        let settings = Settings {
+            primary_engine: TranscriptionEngine::Parakeet,
+            ..Settings::default()
+        };
+        let blocked = vec![(
+            TranscriptionEngine::Parakeet,
+            EngineAvailability::Unavailable(crate::EngineUnavailable::RuntimeNotBuilt),
+        )];
+
+        let fallen_back = selected_primary(&settings, &blocked, |_| None, Some(whisper.clone()));
+
+        assert_eq!(fallen_back.unwrap().engine(), TranscriptionEngine::Whisper);
+    }
+
+    #[test]
+    fn a_dictation_stack_falls_back_to_whisper_when_no_engine_can_run() {
+        let root = temp_root("fallback-stack");
+        let files =
+            crate::AppFiles::from_dirs_for_test(Some(root.join("config")), Some(root.clone()));
+        let catalogue = TranscriptionEngineCatalogue::default();
+        catalogue.set_model_manager(files.model_manager().unwrap());
+        let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = SharedDiagnosticLog::new(true, collecting_sink(&lines));
+        let stack = catalogue
+            .dictation_stack(&Settings::default(), log, no_op_timing_log())
+            .expect("the whisper fallback resolves a stack when nothing can run");
+
+        let error = stack
+            .transcribe(crate::CapturedAudio::mono_16khz(vec![0.0; 16_000]))
+            .err()
+            .expect("the fallback provider reports its own failure");
+
+        assert!(
+            matches!(error, AsrError::ModelMissing { .. }),
+            "expected the missing local model, got {error}"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn automatic_second_opinion_still_builds_and_routes_through_the_catalogue() {
+        let root = temp_root("automatic-stack");
+        let files =
+            crate::AppFiles::from_dirs_for_test(Some(root.join("config")), Some(root.clone()));
+        let catalogue = TranscriptionEngineCatalogue::default();
+        catalogue.set_model_manager(files.model_manager().unwrap());
+        let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = SharedDiagnosticLog::new(true, collecting_sink(&lines));
+        let settings = Settings {
+            second_opinion: SecondOpinionMode::Automatic,
+            ..Settings::default()
+        };
+        let stack = catalogue
+            .dictation_stack(&settings, log, no_op_timing_log())
+            .expect("an automatic-mode stack resolves like a single-engine one when nothing can run");
+
+        let error = stack
+            .transcribe(crate::CapturedAudio::mono_16khz(vec![0.0; 16_000]))
+            .err()
+            .expect("the available engine reports its own failure");
+
+        assert!(
+            matches!(error, AsrError::ModelMissing { .. }),
+            "expected the missing local model, got {error}"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_warm_up_is_absent_when_no_engine_can_run() {
+        let root = temp_root("absent-warm-up");
+        let files =
+            crate::AppFiles::from_dirs_for_test(Some(root.join("config")), Some(root.clone()));
+        let catalogue = TranscriptionEngineCatalogue::default();
+        catalogue.set_model_manager(files.model_manager().unwrap());
+
+        assert!(catalogue.begin_primary_warm_up(&Settings::default()).is_none());
+        assert_eq!(*catalogue.resident_engine.lock().unwrap(), None);
+        assert_eq!(
+            catalogue.preferred_engine_unavailable(&Settings::default()),
+            Some("this build was compiled without support for this engine".to_string())
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
     struct WarmCountingProvider {
         warm_calls: Arc<std::sync::atomic::AtomicUsize>,
     }
@@ -837,9 +935,8 @@ mod tests {
         }
     }
 
-    fn no_op_timing_log() -> ErasedTranscriptionTimingLog {
+    fn no_op_timing_log() -> crate::SharedTranscriptionTimingLog {
         crate::SharedTranscriptionTimingLog::new(crate::FileTranscriptionTimingSink::unavailable())
-            .erased()
     }
 
     #[test]
@@ -881,7 +978,7 @@ mod tests {
             SecondOpinionRouter::single(Arc::new(FakeProvider(TranscriptionEngine::Whisper))
                 as Arc<dyn TranscriptionProvider>),
             log,
-            timing_log.erased(),
+            timing_log,
         );
 
         stack

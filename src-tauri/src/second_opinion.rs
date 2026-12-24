@@ -54,6 +54,9 @@ struct RoutedTranscription {
     selection: SelectionReason,
     second_opinion_engine: Option<TranscriptionEngine>,
     total_latency: Duration,
+    primary_engine: TranscriptionEngine,
+    primary_latency: Duration,
+    second_opinion_latency: Option<Duration>,
 }
 
 impl RoutedTranscription {
@@ -67,6 +70,11 @@ impl RoutedTranscription {
             total_latency_ms: self.total_latency.as_millis() as u64,
             audio_ms: self.audio_duration.as_millis() as u64,
             characters: self.selected.text().chars().count(),
+            primary_engine: self.primary_engine,
+            primary_latency_ms: self.primary_latency.as_millis() as u64,
+            second_opinion_latency_ms: self
+                .second_opinion_latency
+                .map(|latency| latency.as_millis() as u64),
         }
     }
 }
@@ -84,6 +92,12 @@ pub struct RoutingDiagnostics {
     pub total_latency_ms: u64,
     pub audio_ms: u64,
     pub characters: usize,
+    /// The engine that answered first, and how long it took, model load
+    /// included. With no escalation it is also the selected engine.
+    pub primary_engine: TranscriptionEngine,
+    pub primary_latency_ms: u64,
+    /// How long the Second Opinion took, when one ran.
+    pub second_opinion_latency_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -221,20 +235,16 @@ impl SecondOpinionRouter {
         primary: Arc<dyn EngineTranscriber>,
         second: Arc<dyn EngineTranscriber>,
         mode: SecondOpinionMode,
+        coordinator: SecondOpinionCoordinator,
     ) -> Self {
         Self {
             primary,
             second: Some(second),
             mode,
             policy: EscalationPolicy::default(),
-            coordinator: SecondOpinionCoordinator::default(),
+            coordinator,
             observer: None,
         }
-    }
-
-    pub fn with_coordinator(mut self, coordinator: SecondOpinionCoordinator) -> Self {
-        self.coordinator = coordinator;
-        self
     }
 
     #[cfg(test)]
@@ -262,6 +272,8 @@ impl SecondOpinionRouter {
     fn routed(&self, audio: &CapturedAudio) -> Result<RoutedTranscription, AsrError> {
         let started = Instant::now();
         let primary = self.primary.transcribe(audio)?;
+        let primary_engine = primary.engine;
+        let primary_latency = started.elapsed();
         let audio_duration = captured_audio_duration(audio);
 
         let Some(escalation) = self.escalation_for(&primary, audio_duration) else {
@@ -273,6 +285,9 @@ impl SecondOpinionRouter {
                 selection: SelectionReason::PrimaryAccepted,
                 second_opinion_engine: None,
                 total_latency: started.elapsed(),
+                primary_engine,
+                primary_latency,
+                second_opinion_latency: None,
             });
         };
 
@@ -285,12 +300,15 @@ impl SecondOpinionRouter {
                 selection: SelectionReason::PrimaryKeptSecondOpinionUnavailable,
                 second_opinion_engine: None,
                 total_latency: started.elapsed(),
+                primary_engine,
+                primary_latency,
+                second_opinion_latency: None,
             });
         };
 
         let second_engine = second_provider.engine();
         let primary_model_id = self.model_id_for(primary.engine);
-        let unavailable = |latency| RoutedTranscription {
+        let unavailable = |latency, second_opinion_latency| RoutedTranscription {
             model_id: primary_model_id.clone(),
             selected: primary.clone(),
             audio_duration,
@@ -298,13 +316,18 @@ impl SecondOpinionRouter {
             selection: SelectionReason::PrimaryKeptSecondOpinionUnavailable,
             second_opinion_engine: Some(second_engine),
             total_latency: latency,
+            primary_engine,
+            primary_latency,
+            second_opinion_latency: Some(second_opinion_latency),
         };
 
+        let second_started = Instant::now();
         let Some(second) =
             self.second_opinion_within_budget(second_provider, audio, &self.coordinator.gate)
         else {
-            return Ok(unavailable(started.elapsed()));
+            return Ok(unavailable(started.elapsed(), second_started.elapsed()));
         };
+        let second_opinion_latency = second_started.elapsed();
 
         let selection = self
             .policy
@@ -323,6 +346,9 @@ impl SecondOpinionRouter {
             selection,
             second_opinion_engine: Some(second_engine),
             total_latency: started.elapsed(),
+            primary_engine,
+            primary_latency,
+            second_opinion_latency: Some(second_opinion_latency),
         })
     }
 
@@ -612,8 +638,8 @@ mod tests {
             Arc::new(FakeProvider::new(TranscriptionEngine::Whisper, "")),
             Arc::new(slow),
             SecondOpinionMode::Automatic,
+            coordinator.clone(),
         )
-        .with_coordinator(coordinator.clone())
         .with_policy(EscalationPolicy::default().with_budget(Duration::from_millis(50)));
 
         let routed_first = first_segment.route(&speech_of_seconds(3.0)).unwrap();
@@ -628,8 +654,8 @@ mod tests {
             Arc::new(FakeProvider::new(TranscriptionEngine::Whisper, "")),
             Arc::new(next_second),
             SecondOpinionMode::Automatic,
-        )
-        .with_coordinator(coordinator);
+            coordinator,
+        );
 
         let routed_next = next_segment.route(&speech_of_seconds(3.0)).unwrap();
 
@@ -642,13 +668,14 @@ mod tests {
     }
 
     #[test]
-    fn routers_given_no_shared_coordinator_do_not_block_each_other() {
+    fn routers_given_separate_coordinators_do_not_block_each_other() {
         let slow = FakeProvider::new(TranscriptionEngine::Parakeet, "too late")
             .slow(Duration::from_millis(600));
         let first_segment = SecondOpinionRouter::new(
             Arc::new(FakeProvider::new(TranscriptionEngine::Whisper, "")),
             Arc::new(slow),
             SecondOpinionMode::Automatic,
+            SecondOpinionCoordinator::default(),
         )
         .with_policy(EscalationPolicy::default().with_budget(Duration::from_millis(50)));
         assert_eq!(
@@ -663,6 +690,7 @@ mod tests {
             Arc::new(FakeProvider::new(TranscriptionEngine::Whisper, "")),
             Arc::new(FakeProvider::new(TranscriptionEngine::AppleSpeech, "rescued")),
             SecondOpinionMode::Automatic,
+            SecondOpinionCoordinator::default(),
         );
 
         assert_eq!(
@@ -685,8 +713,8 @@ mod tests {
             Arc::new(FakeProvider::new(TranscriptionEngine::Whisper, "")),
             Arc::new(slow),
             SecondOpinionMode::Automatic,
+            coordinator.clone(),
         )
-        .with_coordinator(coordinator.clone())
         .with_policy(EscalationPolicy::default().with_budget(Duration::from_millis(30)));
         assert_eq!(
             first_segment
@@ -702,8 +730,8 @@ mod tests {
             Arc::new(FakeProvider::new(TranscriptionEngine::Whisper, "")),
             Arc::new(FakeProvider::new(TranscriptionEngine::AppleSpeech, "rescued")),
             SecondOpinionMode::Automatic,
-        )
-        .with_coordinator(coordinator);
+            coordinator,
+        );
 
         let routed = later_segment.route(&speech_of_seconds(3.0)).unwrap();
 
@@ -720,8 +748,8 @@ mod tests {
                 calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             }),
             SecondOpinionMode::Automatic,
-        )
-        .with_coordinator(coordinator.clone());
+            coordinator.clone(),
+        );
 
         let routed = router.route(&speech_of_seconds(3.0)).unwrap();
         assert_eq!(
@@ -734,8 +762,8 @@ mod tests {
             Arc::new(FakeProvider::new(TranscriptionEngine::Whisper, "")),
             Arc::new(FakeProvider::new(TranscriptionEngine::AppleSpeech, "rescued")),
             SecondOpinionMode::Automatic,
-        )
-        .with_coordinator(coordinator);
+            coordinator,
+        );
         assert_eq!(
             after.route(&speech_of_seconds(3.0)).unwrap().selection,
             SelectionReason::SecondOpinionSelected
@@ -891,7 +919,12 @@ mod tests {
         second: FakeProvider,
         mode: SecondOpinionMode,
     ) -> SecondOpinionRouter {
-        SecondOpinionRouter::new(Arc::new(primary), Arc::new(second), mode)
+        SecondOpinionRouter::new(
+            Arc::new(primary),
+            Arc::new(second),
+            mode,
+            SecondOpinionCoordinator::default(),
+        )
     }
 
     #[derive(Clone)]
