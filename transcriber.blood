@@ -18,8 +18,8 @@ pub fn TranscribeError.message(e: TranscribeError) -> str {
 }
 
 pub service Transcriber {
-    /// `samples` is 16 kHz mono in [-1, 1].
-    fn transcribe(samples: [f32]) -> str fails { TranscribeError };
+    /// `samples` is 16 kHz mono in [-1, 1]. A hint the model cannot take is ignored.
+    fn transcribe(samples: [f32], language: str, vocabulary: str) -> str fails { TranscribeError };
     /// Where the model is running, such as "vulkan" or "cpu".
     fn backend() -> str;
 }
@@ -29,7 +29,7 @@ pub service Transcriber {
 pub shareable extern service Native {
     fn open(path: [u8]) -> i64 = "slug_open"
     fn close(handle: i64) = "slug_close"
-    fn run(handle: i64, samples: [f32]) -> i32 = "slug_run"
+    fn run(handle: i64, samples: [f32], language: [u8], vocabulary: [u8]) -> i32 = "slug_run"
     fn text(handle: i64, mut out: [u8]) -> u64 = "slug_text"
     fn status_text(status: i32, mut out: [u8]) -> u64 = "slug_status_text"
     fn backend_text(handle: i64, mut out: [u8]) -> u64 = "slug_backend"
@@ -57,8 +57,11 @@ priv fn open_session(path: str) -> i64 needs { Native } fails { TranscribeError 
     handle
 }
 
-priv fn run_session(handle: i64, samples: [f32]) -> str needs { Native } fails { TranscribeError } {
-    let status = Native.run(handle, samples)
+priv fn run_session(handle: i64, samples: [f32], language: str, vocabulary: str) -> str
+needs { Native }
+fails { TranscribeError }
+{
+    let status = Native.run(handle, samples, std.bytes.of_str(language), std.bytes.of_str(vocabulary))
     if status != 0 {
         fail TranscribeError.RunFailed { reason: status_reason(status) }
     }
@@ -78,12 +81,16 @@ pub layer Parakeet(path: str): Transcriber needs { Native } fails { TranscribeEr
     let handle: i64 = open_session(path)?
     defer close_session(handle)
 
-    fn transcribe(samples: [f32]) -> str fails { TranscribeError } { run_session(handle, samples)? }
+    fn transcribe(samples: [f32], language: str, vocabulary: str) -> str fails { TranscribeError } {
+        run_session(handle, samples, language, vocabulary)?
+    }
     fn backend() -> str { session_backend(handle) }
 }
 
 /// Answers `reply` for any audio, naming how many samples it was given.
 pub layer FakeTranscriber(reply: str): Transcriber {
-    fn transcribe(samples: [f32]) -> str fails { TranscribeError } { "$reply (${samples.len()} samples)" }
+    fn transcribe(samples: [f32], language: str, vocabulary: str) -> str fails { TranscribeError } {
+        "$reply (${samples.len()} samples)"
+    }
     fn backend() -> str { "fake" }
 }

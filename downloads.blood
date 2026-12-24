@@ -1,0 +1,158 @@
+/// Model downloads: the only use Slugtale makes of the network. A file arrives as `.part`, and
+/// takes its name only once its size and SHA-256 are right.
+namespace slugtale
+
+@derive(std.Eq, std.Show)
+pub struct DownloadError { message: str }
+
+pub struct Progress {
+    id: str,
+    done: u64,
+    total: u64,
+}
+
+pub fn Progress.percent(p: Progress) -> u64 {
+    if p.total == 0 { return 0 }
+    std.num.min<u64>(p.done * 100 / p.total, 100)
+}
+
+pub service Fetcher {
+    /// Writes what is at `url` to `path`, calling nothing back: the caller watches the file.
+    /// Returns when the transfer ends, or soon after a message arrives on `cancel`.
+    fn fetch(url: str, path: str, cancel: std.sync.Channel<CancelSignal>, id: str, total: u64) fails { DownloadError };
+}
+
+@derive(Copy)
+pub enum CancelSignal {
+    Cancel,
+}
+
+priv fn file_size(path: str) -> u64 needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0 }
+}
+
+priv fn cancelled(cancel: std.sync.Channel<CancelSignal>) -> bool {
+    match cancel.try_recv() {
+        .Ok(_) => true,
+        .Err(why) => !(why is .Empty),
+    }
+}
+
+priv fn curl(url: str, path: str) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = []
+    for word in [
+        "curl", "--fail", "--location", "--silent", "--show-error", "--proto", "=https", "--proto-redir", "=https",
+        "--connect-timeout", "20", "--speed-limit", "1024", "--speed-time", "60", "--output", path.clone(), url.clone(),
+    ] {
+        out.push(std.bytes.Bytes.from_vec(std.bytes.of_str(word)))
+    }
+    out
+}
+
+/// Downloads with curl over HTTPS, reporting the file's growth to the UI and, in tens of percent,
+/// to the log.
+pub layer CurlFetcher(events: std.sync.Channel<UiEvent>, wake: std.os.Fd, live: bool): Fetcher
+needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net }
+{
+    fn fetch(url: str, path: str, cancel: std.sync.Channel<CancelSignal>, id: str, total: u64) fails { DownloadError } {
+        let options = std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+        }
+        let child = try { std.sys.spawn_stdout_raw(std.sys.RawCommand.new(curl(url, path)), options)? } catch {
+            std.sys.IoError { kind, .. } => fail DownloadError { message: "cannot run curl: ${kind.message()}" },
+        }
+        let sink = std.bytes.Bytes.new()
+        let running = true
+        let stopped = false
+        let tenth = 0u64
+        while running && !stopped {
+            // curl writes nothing to stdout, so the pipe ends when curl does.
+            try {
+                running = std.sys.ReadPipeChild.read_within(mut child, mut sink, 200_000_000)? > 0
+            } catch {
+                std.sys.IoError { kind, .. } => running = kind == std.sys.IoKind.TimedOut,
+            }
+            stopped = cancelled(cancel)
+            let progress = Progress { id: id.clone(), done: file_size(path), total }
+            if progress.percent() / 10 > tenth {
+                tenth = progress.percent() / 10
+                std.sys.Stdio.eprintln("slugtale: downloading $id: ${tenth * 10}%")
+            }
+            if live { post_ui(events, wake, .Download { progress: .Some(progress) }) }
+        }
+        std.sys.ReadPipeChild.abort(move child)
+        if stopped { fail DownloadError { message: "cancelled" } }
+    }
+}
+
+priv fn discard(path: str) needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => () }
+}
+
+/// Fetches the model into `dir`, checks it and only then gives it its name. A transfer that fails,
+/// is cancelled or does not match leaves nothing behind.
+pub fn install_model(id: str, spec: ModelSpec, dir: str, cancel: std.sync.Channel<CancelSignal>)
+needs { Fetcher, std.sys.Fs }
+fails { DownloadError }
+{
+    try { std.sys.Fs.make_dir_all(dir)? } catch {
+        std.sys.IoError { kind, .. } => fail DownloadError { message: "cannot create $dir: ${kind.message()}" },
+    }
+    let target = "$dir/${spec.stored_name()}"
+    let part = "$target.part"
+    discard(part)
+    try { Fetcher.fetch(spec.url(), part, cancel, id, spec.len)? } catch {
+        DownloadError { message } => {
+            discard(part)
+            fail DownloadError { message: message.clone() }
+        },
+    }
+    try { check_model(spec, part)? } catch {
+        e => {
+            discard(part)
+            let why: str = match e {
+                .Missing { .. } => "the download failed",
+                .Unreadable { .. } => "the downloaded file cannot be read",
+                .WrongSize { want, got, .. } => "the download is $got bytes, expected $want",
+                .WrongDigest { .. } => "the download's SHA-256 does not match; it was deleted",
+            }
+            fail DownloadError { message: why }
+        },
+    }
+    try { std.sys.Fs.rename(part, target)? } catch {
+        std.sys.IoError { kind, .. } => {
+            discard(part)
+            fail DownloadError { message: "cannot rename the download: ${kind.message()}" }
+        },
+    }
+}
+
+/// One download to run.
+pub struct DownloadJob {
+    id: str,
+    spec: ModelSpec,
+}
+
+/// The download task: one download at a time. Each answer goes to the control task, which is woken
+/// through `wake`.
+pub fn download_loop(
+    jobs: std.sync.Channel<DownloadJob>,
+    cancel: std.sync.Channel<CancelSignal>,
+    dir: str,
+    requests: std.sync.Channel<Request>,
+    wake: std.os.Fd,
+)
+needs { Fetcher, std.sys.Fs, std.sys.Net, std.sys.Stdio }
+{
+    while true {
+        let job = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => break }
+        // A cancel meant for an earlier download.
+        while cancelled(cancel) && cancel.len() > 0 {}
+        let error: str = try { install_model(job.id, job.spec, dir, cancel)?; "" } catch {
+            DownloadError { message } => message.clone(),
+        }
+        std.sys.Stdio.eprintln(if error == "" { "slugtale: downloaded ${job.id}" } else { "slugtale: download of ${job.id}: $error" })
+        let _ = requests.send(.DownloadEnded { id: job.id.clone(), error })
+        wake_up(wake)
+    }
+}

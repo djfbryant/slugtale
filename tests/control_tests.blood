@@ -1,0 +1,154 @@
+namespace slugtale
+
+priv fn ready() -> Vec<Check> { [check("microphone", "Microphone", true, true, "mic", "")] }
+
+priv fn installed_models() -> Vec<str> {
+    [parakeet_spec().file_name.clone(), "parakeet-tdt-0.6b-v3-Q8_0.gguf"]
+}
+
+priv fn effect_words(effects: Vec<ControlEffect>) -> str {
+    let out = ""
+    for effect in effects {
+        let word: str = match effect {
+            .Configure { config } => "configure(${config.mode.name()},${config.language}) ",
+            .Load { id, .. } => "load($id) ",
+            .StartDownload { id, .. } => "download($id) ",
+            .CancelDownload => "cancel ",
+            .Show { .. } => "show ",
+        }
+        out = "$out$word"
+    }
+    out.trim().clone()
+}
+
+priv fn loaded() -> Controller needs { SettingsStore } {
+    let c = Controller.open("/models", true, false)
+    c.loaded = "parakeet-v2"
+    c.checks = ready()
+    c
+}
+
+priv fn asked(mut c: Controller, line: str, mut effects: Vec<ControlEffect>) -> str
+needs { SettingsStore, Platform, ModelFiles, Sources, Monitors, LoginItem }
+{
+    effects.clear()
+    match parse_control(line) {
+        .Some(command) => c.handle(move command, mut effects).line(),
+        .None => "not a command",
+    }
+}
+
+priv fn last(saved: std.sync.Channel<str>) -> Settings {
+    let text = ""
+    loop {
+        match saved.try_recv() {
+            .Ok(next) => text = next.clone(),
+            .Err(_) => break,
+        }
+    }
+    parse_settings(text)
+}
+
+test "a setting is saved and applied at once" {
+    let saved = std.sync.Channel.new<str>(0)
+    provide { FakeSettings("", saved), FakeModels(installed_models()), FakePlatform(ready()), FakeSources([]), FakeMonitors([]), DryRunLogin, std.sys.Stdio.Capture } {
+        let c = loaded()
+        let effects: Vec<ControlEffect> = []
+        assert asked(mut c, "set mode voice", mut effects) == "ok set"
+        assert effect_words(effects) == "configure(voice,)"
+        assert last(saved).mode == DictationMode.Voice
+        assert asked(mut c, "set mode sing", mut effects) == "error: mode takes toggle, hold or voice"
+        assert asked(mut c, "get mode", mut effects) == "voice"
+    }
+    std.sync.Channel.release(move saved)
+}
+
+test "choosing a model loads it, and only a downloaded one can be chosen" {
+    let saved = std.sync.Channel.new<str>(0)
+    provide { FakeSettings("", saved), FakeModels(installed_models()), FakePlatform(ready()), FakeSources([]), FakeMonitors([]), DryRunLogin, std.sys.Stdio.Capture } {
+        let c = loaded()
+        let effects: Vec<ControlEffect> = []
+        assert asked(mut c, "set model whisper-turbo", mut effects) == "error: download it first: slugtale download whisper-turbo"
+        assert asked(mut c, "set model parakeet-v3", mut effects) == "ok set"
+        assert effect_words(effects) == "load(parakeet-v3) configure(hold,)"
+        assert asked(mut c, "set language de", mut effects) == "ok set"
+        assert effect_words(effects) == "configure(hold,de)"
+        // Back to an English model: the language choice goes with it.
+        assert asked(mut c, "set model parakeet-v2", mut effects) == "ok set"
+        assert c.settings.language == "auto"
+        assert asked(mut c, "set language de", mut effects) == "error: the selected model does not offer the language de"
+    }
+    std.sync.Channel.release(move saved)
+}
+
+test "a download is started once, can be cancelled, and the active model is not deleted" {
+    let saved = std.sync.Channel.new<str>(0)
+    provide { FakeSettings("", saved), FakeModels(installed_models()), FakePlatform(ready()), FakeSources([]), FakeMonitors([]), DryRunLogin, std.sys.Stdio.Capture } {
+        let c = loaded()
+        let effects: Vec<ControlEffect> = []
+        assert asked(mut c, "cancel-download", mut effects) == "ignored: nothing is downloading"
+        assert asked(mut c, "download silero-vad", mut effects) == "ok downloading silero-vad"
+        assert effect_words(effects) == "download(silero-vad)"
+        assert asked(mut c, "download parakeet-ultra", mut effects) == "error: already downloading silero-vad"
+        assert asked(mut c, "cancel-download", mut effects) == "ok cancelling"
+        assert effect_words(effects) == "cancel"
+        effects.clear()
+        c.download_ended("silero-vad", "cancelled", mut effects)
+        assert c.downloading == ""
+        assert asked(mut c, "download parakeet-v2", mut effects) == "ignored: already downloaded"
+        assert asked(mut c, "delete parakeet-v2", mut effects) == "error: switch to another model before deleting this one"
+        assert asked(mut c, "delete parakeet-v3", mut effects) == "ok deleted parakeet-v3"
+        assert asked(mut c, "download nothing", mut effects) == "error: no such model: nothing"
+    }
+    std.sync.Channel.release(move saved)
+}
+
+test "with no usable model the first download is selected and loaded" {
+    let saved = std.sync.Channel.new<str>(0)
+    provide { FakeSettings("", saved), FakeModels([]), FakePlatform(ready()), FakeSources([]), FakeMonitors([]), DryRunLogin, std.sys.Stdio.Capture } {
+        let c = Controller.open("/models", true, false)
+        let effects: Vec<ControlEffect> = []
+        c.model_loaded("parakeet-v2", "", "model not found", mut effects)
+        assert c.config().blocked.starts_with("Speech model: model not found")
+        effects.clear()
+        c.download_ended("parakeet-v3", "", mut effects)
+        assert effect_words(effects).starts_with("load(parakeet-v3) configure")
+        assert last(saved).model == "parakeet-v3"
+    }
+    std.sync.Channel.release(move saved)
+}
+
+test "the vocabulary is changed over the protocol and reaches the engine" {
+    let saved = std.sync.Channel.new<str>(0)
+    provide { FakeSettings("vocabulary = [\"Blood\"]\n", saved), FakeModels(installed_models()), FakePlatform(ready()), FakeSources([]), FakeMonitors([]), DryRunLogin, std.sys.Stdio.Capture } {
+        let c = loaded()
+        let effects: Vec<ControlEffect> = []
+        assert asked(mut c, "vocab add Visual Studio Code", mut effects) == "ok added"
+        assert asked(mut c, "vocab list", mut effects) == "Blood\nVisual Studio Code"
+        assert c.config().vocabulary.len() == 2
+        assert asked(mut c, "vocab remove Blood", mut effects) == "ok removed"
+        assert last(saved).vocabulary.len() == 1
+    }
+    std.sync.Channel.release(move saved)
+}
+
+test "the protocol's control lines parse" {
+    assert parse_control("set microphone alsa_input.pci a\n") == .Some(.Set { key: "microphone", value: "alsa_input.pci a" })
+    assert parse_control("get") == .Some(.Get { key: "" })
+    assert parse_control("vocab add  two words") == .Some(.VocabAdd { term: "two words" })
+    assert parse_control("vocab add") == .None
+    assert parse_control("set") == .None
+    assert parse_control("start") == .None
+    assert parse_command("key down\n") == .Some(.KeyDown) && parse_command("key up") == .Some(.KeyUp)
+}
+
+test "a selected model that would not load can be deleted and fetched again" {
+    let saved = std.sync.Channel.new<str>(0)
+    provide { FakeSettings("", saved), FakeModels(installed_models()), FakePlatform(ready()), FakeSources([]), FakeMonitors([]), DryRunLogin, std.sys.Stdio.Capture } {
+        let c = Controller.open("/models", true, false)
+        let effects: Vec<ControlEffect> = []
+        c.model_loaded("parakeet-v2", "", "wrong model contents", mut effects)
+        assert asked(mut c, "delete parakeet-v2", mut effects) == "ok deleted parakeet-v2"
+    }
+    std.sync.Channel.release(move saved)
+}

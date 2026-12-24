@@ -5,9 +5,12 @@ priv fn describe(effects: Vec<Effect>) -> str {
     let out = ""
     for effect in effects {
         let word: str = match effect {
-            .StartCapture => "start ",
+            .StartCapture { .. } => "start ",
+            .ResetDetector => "reset ",
+            .Detect { samples } => "detect(${samples.len()}) ",
+            .DrainDetector => "drain ",
             .StopCapture => "stop ",
-            .Transcribe { samples } => "transcribe(${samples.len()}) ",
+            .Transcribe { samples, .. } => "transcribe(${samples.len()}) ",
             .Deliver { text } => "deliver($text) ",
             .Notify { message } => "notify($message) ",
             .Publish { event } => match event {
@@ -45,7 +48,7 @@ test "a recording goes idle, recording, transcribing, idle" {
     // Audio still in flight after the key is released is part of the recording.
     assert send(mut e, .Audio { samples: loud(100) }) == ""
     assert send(mut e, .CaptureEnded { error: .None }) == "transcribe(8100)"
-    assert send(mut e, .Transcribed { text: "  hello there \n" }) == "deliver(hello there) idle"
+    assert send(mut e, .Transcribed { text: "  hello there \n" }) == "deliver(Hello there) idle"
     assert reply(mut e, .Status) == "idle"
 }
 
@@ -159,7 +162,7 @@ test "a transcript that only contains a filler word is delivered" {
     let _ = send(mut e, .Audio { samples: loud(8000) })
     let _ = send(mut e, .Command { command: .Stop })
     let _ = send(mut e, .CaptureEnded { error: .None })
-    assert send(mut e, .Transcribed { text: "Um, send the email." }) == "deliver(Um, send the email.) idle"
+    assert send(mut e, .Transcribed { text: "Um, send the email." }) == "deliver(Send the email.) idle"
 }
 
 test "capture and transcription failures are notified" {
@@ -177,4 +180,94 @@ test "shutting down while recording stops the capture" {
     let e = Engine.new()
     let _ = send(mut e, .Command { command: .Start })
     assert send(mut e, .Shutdown) == "stop"
+}
+
+priv fn in_mode(mode: DictationMode) -> Engine {
+    let e = Engine.new()
+    let _ = send(mut e, .Configure { config: EngineConfig { mode } })
+    e
+}
+
+priv fn scored(frames: u64, prob: f32) -> Input {
+    .Scored { samples: Vec.filled(frames * FRAME, 0.1f32), probs: Vec.filled(frames, prob) }
+}
+
+test "hold to talk records while the key is down" {
+    let e = in_mode(.Hold)
+    assert reply(mut e, .KeyDown) == "ok recording"
+    assert reply(mut e, .KeyUp) == "ok transcribing"
+}
+
+test "in toggle mode the release means nothing and the next press stops" {
+    let e = in_mode(.Toggle)
+    assert reply(mut e, .KeyDown) == "ok recording"
+    assert reply(mut e, .KeyUp) == "ignored: toggle mode"
+    assert reply(mut e, .KeyDown) == "ok transcribing"
+}
+
+test "voice mode listens on a press and records on speech" {
+    let e = in_mode(.Voice)
+    assert send(mut e, .Command { command: .KeyDown }) == "listening reset start"
+    assert reply(mut e, .KeyUp) == "ignored: voice mode"
+    assert send(mut e, .Audio { samples: loud(1024) }) == "detect(1024)"
+    assert send(mut e, scored(20, 0.9)) == "recording"
+    assert send(mut e, scored(PAUSE_FRAMES, 0.0)) == "transcribe(23040) listening"
+    // The next utterance may start before the first is typed.
+    assert send(mut e, scored(10, 0.9)) == "recording"
+    assert send(mut e, .Transcribed { text: "one" }) == "deliver(One)"
+    assert send(mut e, .Command { command: .KeyDown }) == "stop transcribing"
+    assert send(mut e, .CaptureEnded { error: .None }) == "drain"
+    assert send(mut e, .Drained) == "transcribe(5120)"
+    assert send(mut e, .Transcribed { text: "two" }) == "deliver(Two) idle"
+}
+
+test "stopping voice mode closes the microphone at once, and it opens again only when asked" {
+    let e = in_mode(.Voice)
+    let _ = send(mut e, .Command { command: .Start })
+    assert send(mut e, .Command { command: .Toggle }) == "stop idle"
+    assert send(mut e, .CaptureEnded { error: .None }) == "drain"
+    assert send(mut e, .Drained) == ""
+    assert send(mut e, .Audio { samples: loud(1024) }) == ""
+    assert send(mut e, scored(20, 0.9)) == ""
+    assert reply(mut e, .Start) == "ok listening"
+}
+
+test "changing the mode away from voice stops listening" {
+    let e = in_mode(.Voice)
+    let _ = send(mut e, .Command { command: .Start })
+    assert send(mut e, .Configure { config: EngineConfig { mode: .Hold } }) == "stop idle"
+}
+
+test "a microphone that fails ends listening" {
+    let e = in_mode(.Voice)
+    let _ = send(mut e, .Command { command: .Start })
+    assert send(mut e, .CaptureEnded { error: .Some("no mic") }) == "notify(no mic) drain"
+    assert send(mut e, .Drained) == "idle"
+}
+
+test "a failed requirement gates dictation with its message" {
+    let e = Engine.new()
+    let _ = send(mut e, .Configure { config: EngineConfig { blocked: "Microphone: none" } })
+    assert send(mut e, .Command { command: .KeyDown }) == "notify(Microphone: none)"
+    assert reply(mut e, .Start) == "error: Microphone: none"
+    assert reply(mut e, .Status) == "idle"
+}
+
+test "cleanup can be off, and the vocabulary still applies" {
+    let e = Engine.new()
+    let _ = send(mut e, .Configure { config: EngineConfig { cleanup: false, vocabulary: ["Slugtale"] } })
+    let _ = send(mut e, .Command { command: .Start })
+    let _ = send(mut e, .Audio { samples: loud(8000) })
+    let _ = send(mut e, .Command { command: .Stop })
+    let _ = send(mut e, .CaptureEnded { error: .None })
+    assert send(mut e, .Transcribed { text: "um, slug tale" }) == "deliver(um, Slugtale) idle"
+}
+
+test "a press while listening is still closing starts it again once the audio is in" {
+    let e = in_mode(.Voice)
+    let _ = send(mut e, .Command { command: .Start })
+    let _ = send(mut e, .Command { command: .Stop })
+    assert reply(mut e, .KeyDown) == "ok listening"
+    assert send(mut e, .CaptureEnded { error: .None }) == "drain"
+    assert send(mut e, .Drained) == "listening reset start"
 }

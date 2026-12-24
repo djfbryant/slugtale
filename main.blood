@@ -4,8 +4,8 @@ namespace slugtale
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Signals } {
     cli.run_as<Cli>("slugtale", "0.1.0") { command =>
         match move command {
-            .Daemon { model, audio_file, dry_run, no_ui, no_tray } => provide { Native, std.tasks.PoolTasks, ui.WindowHost, BarPlacement, TrayBus } {
-                daemon(model_path(model, parakeet_spec()), move audio_file, dry_run, no_ui, no_tray)
+            .Daemon { model, audio_file, dry_run, no_ui, no_tray } => provide { Native, VadNative, Outputs, std.tasks.PoolTasks, ui.WindowHost, BarPlacement, TrayBus } {
+                daemon(model, move audio_file, dry_run, no_ui, no_tray)
             },
             other => provide { Native } { run_command(other, parakeet_spec(), parakeet_engine) },
         }
@@ -29,36 +29,79 @@ priv fn parakeet_engine(path: str, samples: [f32]) -> u8 needs { Native, std.sys
 priv fn warm_up() needs { Transcriber, std.sys.Clock, std.sys.Stdio } {
     let start = std.sys.Clock.now()
     let silence: Vec<f32> = Vec.filled(16_000, 0.0f32)
-    try { let _ = Transcriber.transcribe(silence.view_of())? } catch {
+    try { let _ = Transcriber.transcribe(silence.view_of(), "", "")? } catch {
         e => std.sys.Stdio.eprintln("slugtale: warm-up: ${e.message()}"),
     }
     std.sys.Stdio.eprintln("slugtale: warm-up ${(std.sys.Clock.now() - start) / 1_000_000} ms")
 }
 
-/// How loading the model went.
+/// How loading the first model went.
 struct Loaded {
     /// Empty when it worked.
     error: str,
     backend: str,
 }
 
-/// Owns the model: loads and warms it, reports on `ready`, then serves jobs.
-priv fn parakeet_task(
-    path: str,
+/// Tells whoever waits how a load went: the daemon at start, the control task afterwards.
+priv fn report(
+    first: bool,
+    id: str,
+    move loaded: Loaded,
     ready: std.sync.Channel<Loaded>,
-    jobs: std.sync.Channel<Vec<f32>>,
-    inbox: std.sync.Channel<Input>,
+    requests: std.sync.Channel<Request>,
+    wake: std.os.Fd,
 )
-needs { Native, std.sys.Clock, std.sys.Stdio }
+needs { std.sys.Net }
 {
-    try {
-        provide { Parakeet(path) } {
-            warm_up()
-            let _ = ready.send(Loaded { error: "", backend: Transcriber.backend() })
-            transcribe_loop(jobs, inbox)
+    if first {
+        let _ = ready.send(move loaded)
+    } else {
+        let _ = requests.send(.ModelLoaded { id: id.clone(), backend: loaded.backend.clone(), error: loaded.error.clone() })
+        wake_up(wake)
+    }
+}
+
+/// Owns the model: checks, loads and warms it, then serves jobs until asked for another.
+/// The first job must be the model to load.
+priv fn model_task(
+    ready: std.sync.Channel<Loaded>,
+    jobs: std.sync.Channel<Job>,
+    inbox: std.sync.Channel<Input>,
+    requests: std.sync.Channel<Request>,
+    wake: std.os.Fd,
+)
+needs { Native, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net }
+{
+    let next = await_model(jobs, inbox)
+    let first = true
+    while true {
+        let request = match std.mem.take(mut next) {
+            .Some(request) => request,
+            .None => break,
         }
-    } catch {
-        e => { let _ = ready.send(Loaded { error: e.message(), backend: "" }) },
+        let LoadRequest { id, path, spec } = move request
+        let problem: str = try { check_model(spec, path)?; "" } catch { e => e.message() }
+        if problem != "" {
+            std.sys.Stdio.eprintln("slugtale: $problem")
+            report(first, id, Loaded { error: problem, backend: "" }, ready, requests, wake)
+            next = await_model(jobs, inbox)
+        } else {
+            try {
+                provide { Parakeet(path) } {
+                    warm_up()
+                    std.sys.Stdio.eprintln("slugtale: model $id loaded")
+                    report(first, id, Loaded { error: "", backend: Transcriber.backend() }, ready, requests, wake)
+                    next = transcribe_loop(jobs, inbox)
+                }
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln("slugtale: ${e.message()}")
+                    report(first, id, Loaded { error: e.message(), backend: "" }, ready, requests, wake)
+                    next = await_model(jobs, inbox)
+                },
+            }
+        }
+        first = false
     }
 }
 
@@ -69,9 +112,11 @@ priv fn mic_task(
 )
 needs { std.sys.Process, std.sys.Clock, std.sys.Stdio }
 {
-    match file {
-        .Some(samples) => provide { FileMic(samples.clone()) } { capture_loop(capture, inbox) },
-        .None => provide { PwRecordMic } { capture_loop(capture, inbox) },
+    provide { PulseSources } {
+        match file {
+            .Some(samples) => provide { FileMic(samples.clone()) } { capture_loop(capture, inbox) },
+            .None => provide { PwRecordMic } { capture_loop(capture, inbox) },
+        }
     }
 }
 
@@ -80,7 +125,8 @@ priv fn engine_task(
     inbox: std.sync.Channel<Input>,
     replies: std.sync.Channel<Reply>,
     capture: std.sync.Channel<CaptureControl>,
-    jobs: std.sync.Channel<Vec<f32>>,
+    jobs: std.sync.Channel<Job>,
+    detect: std.sync.Channel<DetectJob>,
     live: bool,
     events: std.sync.Channel<UiEvent>,
     wake: std.os.Fd,
@@ -88,10 +134,72 @@ priv fn engine_task(
 needs { std.sys.Process, std.sys.Stdio, std.sys.Net }
 {
     if dry_run {
-        provide { DryRunOutput, LogNotifier, UiEvents(live, events, wake) } { engine_loop(inbox, replies, capture, jobs) }
+        provide { DryRunOutput, LogNotifier, UiEvents(live, events, wake) } {
+            engine_loop(inbox, replies, capture, jobs, detect)
+        }
     } else {
-        provide { WaylandOutput, DesktopNotifier, UiEvents(live, events, wake) } { engine_loop(inbox, replies, capture, jobs) }
+        provide { WaylandOutput, DesktopNotifier, UiEvents(live, events, wake) } {
+            engine_loop(inbox, replies, capture, jobs, detect)
+        }
     }
+}
+
+/// The task that owns the settings and answers clients. It provides the control services.
+priv fn control_task(
+    listener: std.os.Fd,
+    stop: std.os.Fd,
+    asked: std.os.Fd,
+    server: Server,
+    wake: std.os.Fd,
+    dry_run: bool,
+    store: str,
+    models: str,
+    first_error: str,
+    first_backend: str,
+    live: bool,
+    path_override: bool,
+    wayland: bool,
+    file_mic: bool,
+)
+needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process, Outputs }
+{
+    provide { FileSettings(store), DiskModels(models), LinuxPlatform(wayland), PulseSources, WaylandMonitors } {
+        if dry_run {
+            provide { DryRunLogin } {
+                serve_as(listener, stop, asked, server, live, wake, models, !dry_run, live, first_error, first_backend, path_override, file_mic)
+            }
+        } else {
+            provide { SystemdLogin } {
+                serve_as(listener, stop, asked, server, live, wake, models, !dry_run, live, first_error, first_backend, path_override, file_mic)
+            }
+        }
+    }
+}
+
+priv fn serve_as(
+    listener: std.os.Fd,
+    stop: std.os.Fd,
+    asked: std.os.Fd,
+    server: Server,
+    window: bool,
+    wake: std.os.Fd,
+    models: str,
+    typing: bool,
+    live: bool,
+    first_error: str,
+    first_backend: str,
+    path_override: bool,
+    file_mic: bool,
+)
+needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, SettingsStore, ModelFiles, Platform, Sources, Monitors, LoginItem }
+{
+    let controller = Controller.open(models, typing, live)
+    controller.microphone = !file_mic
+    let request = controller.load_request()
+    controller.loading = request.id.clone()
+    // `--model PATH` names a file outside the models folder.
+    if path_override { std.sys.Stdio.eprintln("slugtale: using the model given by --model") }
+    serve(listener, stop, asked, server, window, wake, move controller, request.id, first_backend, first_error)
 }
 
 priv fn pipe_pair() -> (std.os.Fd, std.os.Fd) needs { std.sys.Unix } fails { DaemonError } {
@@ -100,8 +208,13 @@ priv fn pipe_pair() -> (std.os.Fd, std.os.Fd) needs { std.sys.Unix } fails { Dae
     }
 }
 
-priv fn daemon(path: str, move audio_file: Option<str>, dry_run: bool, no_ui: bool, no_tray: bool) -> u8
-needs { Native, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Signals, ui.WindowHost, BarPlacement, TrayBus }
+priv fn env(name: str) -> str needs { std.sys.Env } {
+    let value = std.sys.Env.var(name) ?? ""
+    value.clone()
+}
+
+priv fn daemon(model: Option<str>, move audio_file: Option<str>, dry_run: bool, no_ui: bool, no_tray: bool) -> u8
+needs { Native, VadNative, Outputs, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Signals, ui.WindowHost, BarPlacement, TrayBus }
 {
     try {
         let socket = socket_path()?
@@ -112,8 +225,19 @@ needs { Native, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys
             }),
             .None => .None,
         }
-        try { check_model(parakeet_spec(), path)? } catch {
-            e => fail DaemonError { message: e.message() },
+        let home = env("HOME")
+        let models = models_dir(home, env("XDG_DATA_HOME"))
+        let store = settings_path(home, env("XDG_CONFIG_HOME"))
+        let file_mic = file is .Some(_)
+        // The model the settings name, unless --model names a file.
+        let wayland = env("WAYLAND_DISPLAY") != ""
+        let initial: LoadRequest = provide { FileSettings(store) } {
+            Controller.open(models, !dry_run, false).load_request()
+        }
+        let path_override = model is .Some(_)
+        if model is .Some(path) {
+            initial.path = path.clone()
+            initial.spec = spec_for_path(path, parakeet_spec())
         }
         // Before any thread exists, so every thread inherits the blocked signals.
         let signals = try { std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])? } catch {
@@ -143,83 +267,96 @@ needs { Native, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys
             std.sys.Net.close_quiet(move tray_woken)
         }
         let requests = std.sync.Channel.new<Request>(0)
-        let Channels { inbox, replies, capture, jobs } = Channels.new()
+        let Channels { inbox, replies, capture, jobs, detect } = Channels.new()
         let events = std.sync.Channel.new<UiEvent>(0)
         let ready = std.sync.Channel.new<Loaded>(1)
+        let downloads = std.sync.Channel.new<DownloadJob>(0)
+        let cancel = std.sync.Channel.new<CancelSignal>(0)
+        let ch = Server { requests, inbox, replies, jobs, downloads, cancel, events }
         let failure: str = scope {
-            let speech = fork { parakeet_task(path, ready, jobs, inbox) }
+            let LoadRequest { id, path, spec } = move initial
+            let _ = ch.jobs.send(.Load { id, path, spec })
+            let speech = fork { model_task(ready, ch.jobs, ch.inbox, ch.requests, tray_wake) }
             let loaded: Loaded = try { ready.recv()? } catch {
                 std.sync.ChannelClosed {} => Loaded { error: "the model task ended", backend: "" },
             }
-            if loaded.error != "" {
-                std.tasks.Task.join_ok(move speech)
-                loaded.error.clone()
-            } else {
-                // The window is opened here, before the engine starts, so it knows whether there
-                // is anyone to tell.
-                let runner = ui.app.Runner.open<WindowKey, UiMsg>()
-                defer runner.close()
-                let theme = theme_path(std.sys.Env.var("HOME") ?? "")
-                let spec = parakeet_spec()
-                let model = UiModel.new(load_theme(theme), ModelInfo {
-                    file: spec.file_name.clone(),
-                    bytes: spec.len,
-                    backend: loaded.backend.clone(),
-                })
-                if !no_ui { model.label_font = bold_mono_font() }
-                let live = !no_ui && open_ui(mut runner, model)
-                if !no_ui && !live {
-                    std.sys.Stdio.eprintln("slugtale: no window could be opened; running without a UI")
-                }
-                // Without a session bus there is nothing to connect to, and libdbus would try to
-                // start one.
-                let bus = (std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") ?? "") != ""
-                    || (std.sys.Env.var("XDG_RUNTIME_DIR") ?? "") != ""
-                let tray = if no_tray || !bus { Tray {} } else {
-                    Tray.open(std.sys.Env.var("HOME") ?? "", live)
-                }
-                defer tray.close()
-                let listening = live || tray.handle != 0
-                let mic = fork { mic_task(file, capture, inbox) }
-                let engine = fork { engine_task(dry_run, inbox, replies, capture, jobs, listening, events, engine_wake) }
-                let failed: str = try {
-                    let listener = std.sys.Unix.listen_with_mode(socket, 8, 0o600)?
-                    defer {
-                        std.sys.Net.close_quiet(move listener)
-                        try { std.sys.Fs.remove(socket)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("slugtale: could not remove $socket") }
-                    }
-                    std.sys.Stdio.eprintln("slugtale: listening on $socket")
-                    let server = fork {
-                        serve(listener, served, requests, tray_woken, inbox, replies, live, events, socket_wake)
-                    }
-                    let stopped = live && run_ui(
-                        mut runner, move model, events, engine_woken, socket_woken, control, signals, theme,
-                        requests, tray_wake, mut tray,
-                    )
-                    // Without a UI, or should the UI stop by itself, dictation carries on.
-                    if !stopped {
-                        wait_for_stop(signals, control, mut tray, events, engine_woken, requests, tray_wake)
-                    }
-                    std.sys.Stdio.eprintln("slugtale: shutting down")
-                    try { std.sys.Net.send(control, std.bytes.of_str("."))? } catch { std.sys.IoError { .. } => () }
-                    std.tasks.Task.join_ok(move server)
-                    ""
-                } catch {
-                    std.sys.IoError { kind, .. } => "socket $socket: ${kind.message()}",
-                }
-                // Consume the signal, or closing the watcher would deliver it and kill us.
-                try { let _ = std.sys.Signals.try_recv(signals)? } catch { std.sys.IoError { .. } => () }
-                let _ = inbox.send(.Shutdown)
-                std.tasks.Task.join_ok(move engine)
-                std.tasks.Task.join_ok(move mic)
-                std.tasks.Task.join_ok(move speech)
-                failed
+            let first_error: str = loaded.error.clone()
+            let first_backend: str = loaded.backend.clone()
+            // The window is opened here, before the engine starts, so it knows whether there
+            // is anyone to tell.
+            let runner = ui.app.Runner.open<WindowKey, UiMsg>()
+            defer runner.close()
+            let theme = theme_path(home)
+            let ui_model = UiModel.new(load_theme(theme))
+            if !no_ui { ui_model.label_font = bold_mono_font() }
+            let live = !no_ui && open_ui(mut runner, ui_model)
+            if !no_ui && !live {
+                std.sys.Stdio.eprintln("slugtale: no window could be opened; running without a UI")
             }
+            // Without a session bus there is nothing to connect to, and libdbus would try to
+            // start one.
+            let bus = env("DBUS_SESSION_BUS_ADDRESS") != "" || env("XDG_RUNTIME_DIR") != ""
+            let tray = if no_tray || !bus { Tray {} } else { Tray.open(home, live) }
+            defer tray.close()
+            let listening = live || tray.handle != 0
+            let mic = fork { mic_task(file, capture, ch.inbox) }
+            let engine = fork { engine_task(dry_run, ch.inbox, ch.replies, capture, ch.jobs, detect, listening, ch.events, engine_wake) }
+            let detector_model: str = "$models/${speech_detector().spec.stored_name()}"
+            let detector = fork { detector_task(detect, ch.inbox, detector_model) }
+            let downloader = fork {
+                provide { CurlFetcher(ch.events, socket_wake, live) } {
+                    download_loop(ch.downloads, ch.cancel, models, ch.requests, tray_wake)
+                }
+            }
+            let failed: str = try {
+                let listener = std.sys.Unix.listen_with_mode(socket, 8, 0o600)?
+                defer {
+                    std.sys.Net.close_quiet(move listener)
+                    try { std.sys.Fs.remove(socket)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("slugtale: could not remove $socket") }
+                }
+                std.sys.Stdio.eprintln("slugtale: listening on $socket")
+                let server = fork {
+                    control_task(
+                        listener, served, tray_woken,
+                        ch,
+                        socket_wake,
+                        dry_run, store, models, first_error, first_backend, live, path_override, wayland, file_mic,
+                    )
+                }
+                let stopped = live && run_ui(
+                    mut runner, move ui_model, ch.events, engine_woken, socket_woken, control, signals, theme,
+                    ch.requests, tray_wake, mut tray,
+                )
+                // Without a UI, or should the UI stop by itself, dictation carries on.
+                if !stopped {
+                    wait_for_stop(signals, control, mut tray, ch.events, engine_woken, ch.requests, tray_wake)
+                }
+                std.sys.Stdio.eprintln("slugtale: shutting down")
+                try { std.sys.Net.send(control, std.bytes.of_str("."))? } catch { std.sys.IoError { .. } => () }
+                std.tasks.Task.join_ok(move server)
+                ""
+            } catch {
+                std.sys.IoError { kind, .. } => "socket $socket: ${kind.message()}",
+            }
+            // Consume the signal, or closing the watcher would deliver it and kill us.
+            try { let _ = std.sys.Signals.try_recv(signals)? } catch { std.sys.IoError { .. } => () }
+            let _ = ch.cancel.send(.Cancel)
+            std.sync.Channel.close(ch.downloads)
+            let _ = ch.inbox.send(.Shutdown)
+            std.tasks.Task.join_ok(move engine)
+            std.tasks.Task.join_ok(move mic)
+            std.tasks.Task.join_ok(move detector)
+            std.tasks.Task.join_ok(move downloader)
+            std.tasks.Task.join_ok(move speech)
+            failed
         }
-        Channels { inbox, replies, capture, jobs }.release()
+        let Server { requests, inbox, replies, jobs, downloads, cancel, events } = move ch
+        Channels { inbox, replies, capture, jobs, detect }.release()
         std.sync.Channel.close_drain(move events) { move item => let _ = item }
         std.sync.Channel.release(move ready)
         std.sync.Channel.close_drain(move requests) { move item => let _ = item }
+        std.sync.Channel.close_drain(move downloads) { move item => let _ = item }
+        std.sync.Channel.close_drain(move cancel) { move item => let _ = item }
         if failure != "" { fail DaemonError { message: failure } }
         0
     } catch {

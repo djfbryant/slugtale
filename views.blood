@@ -1,14 +1,21 @@
-/// The two windows, drawn from a UiModel: the dictation bar and the settings window.
+/// What the windows are drawn from, and the dictation bar. settings_view.blood draws the settings.
 namespace slugtale
 
 /// The bar window: the vial, with room above for its overshoot and below for its drop.
 pub const BAR_W: f32 = 248.0
 pub const BAR_H: f32 = 66.0
 pub const VIAL_TOP: f32 = 2.0
-pub const SETTINGS_W: f32 = 480.0
-pub const SETTINGS_H: f32 = 360.0
+pub const SETTINGS_W: f32 = 640.0
+pub const SETTINGS_H: f32 = 560.0
 
 @derive(Copy, std.Eq)
+pub enum Tab {
+    Dictation,
+    Models,
+    Vocabulary,
+    System,
+}
+
 pub enum UiMsg {
     /// The engine or the socket has posted a UiEvent.
     Wake,
@@ -22,21 +29,18 @@ pub enum UiMsg {
     CopyTranscript,
     /// The session bus has something for the tray.
     TrayBus,
-}
-
-/// What the settings window says about the loaded model.
-pub struct ModelInfo {
-    file: str,
-    bytes: u64,
-    /// As transcribe.cpp reports it: "cpu", "vulkan", ...
-    backend: str,
+    ShowTab { tab: Tab },
+    /// Ask the daemon for something, as a protocol line.
+    Send { line: str },
+    /// The vocabulary field's text changed.
+    Draft { text: str },
+    AddTerm,
 }
 
 pub struct UiModel {
     palette: Palette,
-    info: ModelInfo,
     bar: BarModel,
-    /// Bumped to replace a bar whose surface died.
+    /// Bumped to replace a bar whose surface died, or to move it.
     bar_generation: u64 = 0,
     /// The bar could not be opened; not declared until `bar_retry_ns` or a recording starts.
     bar_down: bool = false,
@@ -55,17 +59,24 @@ pub struct UiModel {
     /// The face the label is set in: `ui.FACE_USER` once `label_font` is registered with the bar.
     bar_face: u8 = ui.FACE_MONO,
     tray: Tray = Tray {},
+    /// What the control task last said.
+    snapshot: Snapshot = Snapshot {},
+    tab: Tab = Tab.Dictation,
+    draft: str = "",
+    progress: Option<Progress> = Option.None,
+    /// Why the last request was refused.
+    notice: str = "",
 }
 
-pub fn UiModel.new(palette: Palette, move info: ModelInfo) -> UiModel {
-    UiModel { palette, info: move info, bar: BarModel.new() }
+pub fn UiModel.new(palette: Palette) -> UiModel {
+    UiModel { palette, bar: BarModel.new() }
 }
 
 pub fn UiModel.event(mut m: UiModel, event: EngineEvent, now_ns: u64) {
     match event {
         .StateChanged { state } => {
             m.state = state
-            if state == State.Recording { m.bar_down = false }
+            if state == State.Recording || state == State.Listening { m.bar_down = false }
         },
         .Transcript { text } => {
             m.last_transcript = text.clone()
@@ -75,6 +86,15 @@ pub fn UiModel.event(mut m: UiModel, event: EngineEvent, now_ns: u64) {
     }
     m.now_ns = now_ns
     m.bar.apply(event, now_ns)
+}
+
+/// Takes the control task's picture. True when the bar must move.
+pub fn UiModel.show(mut m: UiModel, move snapshot: Snapshot) -> bool {
+    let moved = snapshot.settings.bar_position != m.snapshot.settings.bar_position
+        || snapshot.settings.monitor != m.snapshot.settings.monitor
+    if snapshot.downloading == "" { m.progress = .None }
+    m.snapshot = move snapshot
+    moved
 }
 
 pub fn UiModel.bar_failed(mut m: UiModel, retry_at_ns: u64) {
@@ -91,11 +111,11 @@ pub fn UiModel.open_settings(mut m: UiModel) {
     m.settings_open = true
 }
 
-priv fn ink(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+fn ink(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
 
-priv fn faded(rgb: u32, alpha: f32) -> ui.Color { ui.Color.from_rgb(rgb, alpha) }
+fn faded(rgb: u32, alpha: f32) -> ui.Color { ui.Color.from_rgb(rgb, alpha) }
 
-priv fn text_style<Msg>(mut v: ui.View<Msg>, rgb: u32, size: f32, face: u8) -> ui.StyleId {
+fn text_style<Msg>(mut v: ui.View<Msg>, rgb: u32, size: f32, face: u8) -> ui.StyleId {
     v.style(ui.Style { color: .Some(ink(rgb)), font: ui.Font.sized(size, face) })
 }
 
@@ -168,109 +188,6 @@ pub fn draw_bar(m: UiModel, mut v: ui.View<UiMsg>) {
             v.col_ix(layer, size) { mut v => paint_layer(mut v, shapes.view_of(), from, to, m.bar_face, dy, frame.alpha) }
             from = to
             layer += 1
-        }
-    }
-}
-
-// --- Settings ---
-
-priv fn state_label(state: State) -> str {
-    match state {
-        .Idle => "Ready",
-        .Recording => "Recording",
-        .Transcribing => "Transcribing…",
-    }
-}
-
-pub fn backend_label(backend: str) -> str {
-    let lower: str = std.text.ascii_lower_str(backend)
-    // transcribe.cpp names the device too, as in "vulkan1".
-    if lower.starts_with("vulkan") { return "Vulkan (GPU)" }
-    match lower {
-        "cpu" => "CPU",
-        "" => "Vulkan (build)",
-        other => other.clone(),
-    }
-}
-
-/// "695 MB · verified", followed by a drawn tick. The daemon only starts once the size and SHA-256
-/// have matched.
-pub fn model_line(bytes: u64) -> str {
-    "${bytes / 1_048_576} MB · verified"
-}
-
-/// One row: the name, the value and, under it, a smaller note, ticked when `ticked`.
-priv fn setting<Msg>(mut v: ui.View<Msg>, key: str, name: str, value: str, note: str, ticked: bool, p: Palette) {
-    v.row(key, ui.Box { gap: 12.0 }) { mut v =>
-        v.col("name", ui.Box { w: .Fixed(76.0) }) { mut v =>
-            let st = text_style(mut v, p.dim, 13.0, ui.FACE_REGULAR)
-            v.text("t", name, st)
-        }
-        v.col("value", ui.Box { gap: 2.0 }) { mut v =>
-            let st = text_style(mut v, p.foreground, 13.0, ui.FACE_REGULAR)
-            v.text("t", value, st)
-            if note != "" {
-                v.row("note", ui.Box { gap: 5.0, align: .Center }) { mut v =>
-                    let small = text_style(mut v, p.dim, 11.0, ui.FACE_REGULAR)
-                    v.col("n", ui.Box { w: .Hug }) { mut v => v.text("t", note, small) }
-                    // The default font has no tick glyph, so it is drawn.
-                    if ticked {
-                        v.canvas("tick", ui.Size { w: 12.0, h: 12.0 }) { mut c, _ =>
-                            capsule(mut c, 1.5, 6.5, 4.5, 9.5, 1.8, ink(p.green))
-                            capsule(mut c, 4.5, 9.5, 10.5, 2.5, 1.8, ink(p.green))
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-pub fn draw_settings(m: UiModel, mut v: ui.View<UiMsg>) {
-    let p = m.palette
-    let page = v.style(ui.Style { bg: .Some(ink(p.background)), pad: ui.Insets.all(20.0) })
-    v.col("settings", ui.Box { h: .Fill, gap: 14.0, style: page }) { mut v =>
-        v.row("header", ui.Box { gap: 12.0, align: .Center }) { mut v =>
-            v.image("logo", ui.Size { w: 44.0, h: 44.0 }, m.logo)
-            v.col("title", ui.Box { gap: 2.0 }) { mut v =>
-                let big = text_style(mut v, p.foreground, 20.0, ui.FACE_BOLD)
-                v.text("name", "Slugtale", big)
-                let small = text_style(mut v, p.dim, 12.0, ui.FACE_REGULAR)
-                v.text("tag", "Local dictation", small)
-            }
-        }
-        let card = v.style(ui.Style { bg: .Some(ink(p.surface)), pad: ui.Insets.all(14.0), radius: 12.0 })
-        v.col("rows", ui.Box { gap: 9.0, style: card }) { mut v =>
-            setting(mut v, "model", "Model", m.info.file, model_line(m.info.bytes), true, p)
-            setting(mut v, "backend", "Backend", backend_label(m.info.backend), "", false, p)
-            setting(mut v, "hotkey", "Hotkey", "Ctrl + ` (hold)", "Set in Omarchy › Setup › Defaults › Dictation", false, p)
-            setting(mut v, "state", "State", state_label(m.state), "", false, p)
-        }
-        v.col("last", ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
-            v.row("head", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
-                let small = text_style(mut v, p.dim, 12.0, ui.FACE_REGULAR)
-                v.col("h", ui.Box { w: .Hug }) { mut v => v.text("t", "Last transcript", small) }
-                if m.last_transcript != "" {
-                    let button = v.style(ui.Style {
-                        bg: .Some(ink(p.surface))
-                        hover_bg: .Some(ink(blend(p.surface, p.accent, 30u32)))
-                        border: .Some(faded(p.accent, 0.6))
-                        border_w: 1.0
-                        color: .Some(ink(p.foreground))
-                        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
-                        pad: ui.Insets.xy(12.0, 4.0)
-                        radius: 8.0
-                    })
-                    let label = if m.copied { "Copied" } else { "Copy" }
-                    v.button_styled("copy", label, button, .CopyTranscript)
-                }
-            }
-            let body = text_style(mut v, if m.last_transcript == "" { p.dim } else { p.foreground }, 13.0, ui.FACE_REGULAR)
-            let shown: str = if m.last_transcript == "" { "Nothing dictated yet." } else { shorten(m.last_transcript, 110) }
-            let lines = wrap_words(shown, 62)
-            for i in 0..lines.len() {
-                v.col_ix(i, ui.Box {}) { mut v => v.text("line", lines[i], body) }
-            }
         }
     }
 }

@@ -220,7 +220,7 @@ test "a new recording cuts a flash short, even on its way out" {
 }
 
 test "the UI model keeps the state and last transcript for the settings window" {
-    let m = UiModel.new(Palette.blood(), ModelInfo { file: "m.gguf", bytes: 1_048_576, backend: "vulkan" })
+    let m = UiModel.new(Palette.blood())
     m.event(state(.Transcribing), T)
     assert m.state == State.Transcribing
     m.event(.Transcript { text: "hello there" }, T)
@@ -231,7 +231,7 @@ test "the UI model keeps the state and last transcript for the settings window" 
 }
 
 test "asking for settings again bumps the window so it takes focus" {
-    let m = UiModel.new(Palette.blood(), ModelInfo { file: "m.gguf", bytes: 1, backend: "cpu" })
+    let m = UiModel.new(Palette.blood())
     m.open_settings()
     assert m.settings_open && m.settings_generation == 0
     m.open_settings()
@@ -239,7 +239,7 @@ test "asking for settings again bumps the window so it takes focus" {
 }
 
 test "a bar that could not open is tried again later or at the next recording" {
-    let m = UiModel.new(Palette.blood(), ModelInfo { file: "m.gguf", bytes: 1, backend: "cpu" })
+    let m = UiModel.new(Palette.blood())
     m.bar_failed(T + 10)
     m.retry_bar(T + 9)
     assert m.bar_down
@@ -258,6 +258,22 @@ test "long text is shortened and wrapped on character boundaries" {
     assert shorten("ééééééé", 4) == "ééé…"
     let lines = wrap_words("one two three four", 9)
     assert lines.len() == 2 && lines[0] == "one two" && lines[1] == "three…" || lines.len() == 3
-    assert model_line(729_574_912) == "695 MB · verified"
     assert backend_label("vulkan1") == "Vulkan (GPU)" && backend_label("cpu") == "CPU"
+}
+
+test "the bar stays listening between utterances and leaves when listening stops" {
+    let m = BarModel.new()
+    m.apply(state(.Listening), T)
+    assert m.frame().state == VialState.Listening
+    m.apply(state(.Recording), T + 10)
+    assert m.frame().state == VialState.Recording
+    m.apply(state(.Listening), T + 20)
+    assert m.frame().state == VialState.Listening
+    m.apply(.Transcript { text: "hi" }, T + 30)
+    assert m.frame().state == VialState.Typed
+    let now = advance(mut m, T + 30, 1_100)
+    assert m.visible() && m.frame().state == VialState.Listening
+    m.apply(state(.Idle), now)
+    let _ = advance(mut m, now, 200)
+    assert !m.visible()
 }

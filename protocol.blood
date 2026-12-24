@@ -7,6 +7,9 @@ pub enum Command {
     Stop,
     Toggle,
     Status,
+    /// The dictation key went down or came up; the dictation mode says what that means.
+    KeyDown,
+    KeyUp,
 }
 
 pub fn Command.wire(c: Command) -> str {
@@ -15,6 +18,8 @@ pub fn Command.wire(c: Command) -> str {
         .Stop => "stop",
         .Toggle => "toggle",
         .Status => "status",
+        .KeyDown => "key down",
+        .KeyUp => "key up",
     }
 }
 
@@ -46,12 +51,67 @@ pub fn parse_command(line: str) -> Option<Command> {
     if word == "stop" { return .Some(.Stop) }
     if word == "toggle" { return .Some(.Toggle) }
     if word == "status" { return .Some(.Status) }
+    if word == "key down" { return .Some(.KeyDown) }
+    if word == "key up" { return .Some(.KeyUp) }
+    .None
+}
+
+/// A request about settings, models or readiness, which the daemon's control task answers.
+@derive(std.Eq, std.Show)
+pub enum ControlCommand {
+    Set { key: str, value: str },
+    Get { key: str },
+    VocabAdd { term: str },
+    VocabRemove { term: str },
+    VocabList,
+    Models,
+    Download { id: str },
+    CancelDownload,
+    Delete { id: str },
+    /// Run the readiness checks again.
+    Check,
+}
+
+/// The first word of `line` and what follows it.
+priv fn head_and_rest(line: str) -> (str, str) {
+    try {
+        let pair = std.text.split_once(line, " ")?
+        let tail: str = pair.after.trim()
+        (pair.before.clone(), tail)
+    } catch {
+        std.NotFound {} => (line.clone(), ""),
+    }
+}
+
+pub fn parse_control(line: str) -> Option<ControlCommand> {
+    let bare: str = line.trim()
+    let (word, rest) = head_and_rest(bare)
+    if word == "set" {
+        let (key, value) = head_and_rest(rest)
+        if key == "" { return .None }
+        return .Some(.Set { key, value })
+    }
+    if word == "vocab" {
+        let (verb, term) = head_and_rest(rest)
+        if verb == "add" && term != "" { return .Some(.VocabAdd { term }) }
+        if verb == "remove" && term != "" { return .Some(.VocabRemove { term }) }
+        if verb == "list" && term == "" { return .Some(.VocabList) }
+        return .None
+    }
+    if word == "get" { return .Some(.Get { key: rest }) }
+    if word == "download" && rest != "" { return .Some(.Download { id: rest }) }
+    if word == "delete" && rest != "" { return .Some(.Delete { id: rest }) }
+    if bare == "models" { return .Some(.Models) }
+    if bare == "cancel-download" { return .Some(.CancelDownload) }
+    if bare == "check" { return .Some(.Check) }
     .None
 }
 
 @derive(std.Eq, std.Show, Copy)
 pub enum State {
     Idle,
+    /// Voice-activated dictation: the microphone is open, waiting for speech.
+    Listening,
     Recording,
     Transcribing,
 }
@@ -59,6 +119,7 @@ pub enum State {
 pub fn State.name(s: State) -> str {
     match s {
         .Idle => "idle",
+        .Listening => "listening",
         .Recording => "recording",
         .Transcribing => "transcribing",
     }
@@ -73,6 +134,8 @@ pub enum Reply {
     Status { state: State },
     /// A UI request was passed on.
     Done { what: str },
+    /// The answer to a question, which may span lines.
+    Text { text: str },
     Refused { reason: str },
 }
 
@@ -82,6 +145,7 @@ pub fn Reply.line(r: Reply) -> str {
         .Ignored { reason } => "ignored: $reason",
         .Status { state } => state.name(),
         .Done { what } => "ok $what",
+        .Text { text } => text.clone(),
         .Refused { reason } => "error: $reason",
     }
 }

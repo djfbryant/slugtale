@@ -40,14 +40,37 @@ pub fn draw_window(window: WindowKey, m: UiModel, mut v: ui.View<UiMsg>) {
     }
 }
 
-/// Stages the layer-shell placement the bar opens with: bottom edge, centred, no keyboard.
+/// Stages the layer-shell placement the bar opens with: bottom edge, no keyboard.
 /// `ui.app.Runner` cannot ask for this itself. It stays staged, and only panel windows read it.
 pub shareable extern service BarPlacement {
-    fn anchor_bottom(margin: i32) = "slug_anchor_bar"
+    fn anchor(anchors: u32, bottom: i32, side: i32, output: u32) = "slug_anchor_bar"
 }
 
 /// Leaves the vial's foot 48 points above the screen's bottom edge: the window has 8 more below it.
 pub const BAR_MARGIN: i32 = 40
+
+/// Where the bar goes: the anchors, the margins and the output, as layer-shell counts them.
+pub fn bar_placement(position: BarPosition, monitor: str, monitors: Vec<str>) -> (u32, i32, i32, u32) {
+    // Anchor bits: bottom 2, left 4, right 8. Bottom alone is centred.
+    let (anchors, side) = match position {
+        .BottomCenter => (2u32, 0i32),
+        .BottomLeft => (6u32, SIDE_MARGIN),
+        .BottomRight => (10u32, SIDE_MARGIN),
+    }
+    let output = 4_294_967_295u32
+    for i in 0..monitors.len() {
+        if monitors[i] == monitor { output = i.to_u32() }
+    }
+    (anchors, BAR_MARGIN, side, output)
+}
+
+pub fn place_bar(m: UiModel) needs { BarPlacement } {
+    let (anchors, bottom, side, output) =
+        bar_placement(m.snapshot.settings.bar_position, m.snapshot.settings.monitor, m.snapshot.monitors)
+    BarPlacement.anchor(anchors, bottom, side, output)
+}
+
+pub const SIDE_MARGIN: i32 = 24
 
 /// Registers the label's font with the bar window. Returns the face to draw the label in.
 pub fn register_label_font(mut sh: ui.Window, path: str) -> u8 needs { ui.WindowHost } {

@@ -9,11 +9,38 @@ pub const MIN_SAMPLES: u64 = 4_800 // 0.3 s
 /// One voice-level reading covers this much audio.
 pub const LEVEL_CHUNK: u64 = 480 // 30 ms
 
+/// What the engine needs to know of the settings, and whether dictation is possible at all.
+pub struct EngineConfig {
+    mode: DictationMode = DictationMode.Hold,
+    cleanup: bool = true,
+    /// The speech is known to be English, so "um" and "er" are fillers.
+    english: bool = true,
+    vocabulary: Vec<str> = [],
+    /// The language hint for the model; empty for none.
+    language: str = "",
+    /// A PipeWire source name; empty picks one.
+    microphone: str = "",
+    prefer_builtin: bool = true,
+    /// Why dictation is not possible; empty when it is.
+    blocked: str = "",
+}
+
+/// What the model is told beyond the audio.
+pub struct Hints {
+    language: str = "",
+    vocabulary: Vec<str> = [],
+}
+
 pub enum Input {
     Command { command: Command },
+    Configure { config: EngineConfig },
     Audio { samples: Vec<f32> },
     /// The audio source has delivered everything it will. `error` names a failed capture.
     CaptureEnded { error: Option<str> },
+    /// The speech detector's score for each frame of `samples`.
+    Scored { samples: Vec<f32>, probs: Vec<f32> },
+    /// The speech detector has scored everything it was given.
+    Drained,
     Transcribed { text: str },
     TranscribeFailed { reason: str },
     Shutdown,
@@ -30,9 +57,14 @@ pub enum EngineEvent {
 }
 
 pub enum Effect {
-    StartCapture,
+    StartCapture { microphone: str, prefer_builtin: bool },
     StopCapture,
-    Transcribe { samples: Vec<f32> },
+    ResetDetector,
+    /// Score these samples for speech.
+    Detect { samples: Vec<f32> },
+    /// Answer `Drained` once everything before this has been scored.
+    DrainDetector,
+    Transcribe { samples: Vec<f32>, hints: Hints },
     Deliver { text: str },
     Notify { message: str },
     Publish { event: EngineEvent },
@@ -59,12 +91,22 @@ pub fn is_only_filler(text: str) -> bool {
 }
 
 pub struct Engine {
+    config: EngineConfig = EngineConfig {},
     state: State = State.Idle,
     /// Recording has ended and the source is still handing over its last audio.
     draining: bool = false,
     samples: Vec<f32> = [],
     metered: u64 = 0,
     voiced: bool = false,
+    /// Voice mode: the microphone is open and speech starts a recording.
+    listening: bool = false,
+    /// Voice mode: listening has stopped and its last audio is still on the way.
+    closing: bool = false,
+    /// A press while closing: listen again as soon as the old audio is in.
+    restart: bool = false,
+    segmenter: Segmenter = Segmenter {},
+    /// Recordings sent to the model and not yet answered.
+    in_flight: u64 = 0,
 }
 
 pub fn Engine.new() -> Engine {
@@ -76,20 +118,62 @@ priv fn Engine.enter(mut e: Engine, state: State, mut effects: Vec<Effect>) {
     effects.push(.Publish { event: .StateChanged { state } })
 }
 
-priv fn Engine.start(mut e: Engine, mut effects: Vec<Effect>) -> Reply {
-    match e.state {
-        .Idle => {
-            e.samples.clear()
-            e.metered = 0
-            e.voiced = false
-            e.draining = false
-            e.enter(.Recording, mut effects)
-            effects.push(.StartCapture)
-            .Accepted { state: .Recording }
-        },
-        .Recording => .Ignored { reason: "already recording" },
-        .Transcribing => .Ignored { reason: "busy transcribing" },
+/// Moves to the state the flags describe, telling only of a change.
+priv fn Engine.settle(mut e: Engine, mut effects: Vec<Effect>) {
+    let state = if e.listening {
+        if e.segmenter.speaking { State.Recording } else { State.Listening }
+    } else if e.in_flight > 0 || (e.closing && e.segmenter.speaking) {
+        State.Transcribing
+    } else {
+        State.Idle
     }
+    if state != e.state { e.enter(state, mut effects) }
+}
+
+priv fn Engine.open_mic(e: Engine, mut effects: Vec<Effect>) {
+    effects.push(.StartCapture { microphone: e.config.microphone.clone(), prefer_builtin: e.config.prefer_builtin })
+}
+
+priv fn Engine.send_to_model(mut e: Engine, move samples: Vec<f32>, mut effects: Vec<Effect>) {
+    e.in_flight += 1
+    let hints = Hints { language: e.config.language.clone(), vocabulary: copy_terms(e.config.vocabulary) }
+    effects.push(.Transcribe { samples, hints })
+}
+
+priv fn Engine.start(mut e: Engine, mut effects: Vec<Effect>) -> Reply {
+    if e.listening || e.restart { return .Ignored { reason: "already listening" } }
+    if e.closing {
+        if e.config.mode != DictationMode.Voice { return .Ignored { reason: "busy transcribing" } }
+        e.restart = true
+        return .Accepted { state: .Listening }
+    }
+    match e.state {
+        .Recording => return .Ignored { reason: "already recording" },
+        .Listening => return .Ignored { reason: "already listening" },
+        .Transcribing => return .Ignored { reason: "busy transcribing" },
+        .Idle => (),
+    }
+    if e.config.blocked != "" {
+        let why: str = e.config.blocked.clone()
+        effects.push(.Publish { event: .Failed { message: why.clone() } })
+        effects.push(.Notify { message: why.clone() })
+        return .Refused { reason: why }
+    }
+    e.samples.clear()
+    e.metered = 0
+    e.voiced = false
+    e.draining = false
+    if e.config.mode == DictationMode.Voice {
+        e.listening = true
+        e.segmenter.reset()
+        e.enter(.Listening, mut effects)
+        effects.push(.ResetDetector)
+        e.open_mic(mut effects)
+        return .Accepted { state: .Listening }
+    }
+    e.enter(.Recording, mut effects)
+    e.open_mic(mut effects)
+    .Accepted { state: .Recording }
 }
 
 /// Ends the recording; the audio still in flight arrives before CaptureEnded.
@@ -99,27 +183,50 @@ priv fn Engine.finish(mut e: Engine, mut effects: Vec<Effect>) {
     effects.push(.StopCapture)
 }
 
+/// Closes the microphone of voice mode. What was being said is still transcribed.
+priv fn Engine.stop_listening(mut e: Engine, mut effects: Vec<Effect>) -> Reply {
+    e.listening = false
+    e.closing = true
+    effects.push(.StopCapture)
+    e.settle(mut effects)
+    .Accepted { state: e.state }
+}
+
 priv fn Engine.stop(mut e: Engine, mut effects: Vec<Effect>) -> Reply {
+    if e.listening { return e.stop_listening(mut effects) }
+    if e.restart {
+        e.restart = false
+        return .Accepted { state: e.state }
+    }
     match e.state {
         .Recording => {
             e.finish(mut effects)
             .Accepted { state: .Transcribing }
         },
-        .Idle => .Ignored { reason: "not recording" },
-        .Transcribing => .Ignored { reason: "not recording" },
+        .Idle | .Listening | .Transcribing => .Ignored { reason: "not recording" },
     }
+}
+
+priv fn Engine.toggle(mut e: Engine, mut effects: Vec<Effect>) -> Reply {
+    if e.listening || e.restart || e.state == State.Recording { return e.stop(mut effects) }
+    e.start(mut effects)
 }
 
 pub fn Engine.command(mut e: Engine, command: Command, mut effects: Vec<Effect>) -> Reply {
     match command {
         .Start => e.start(mut effects),
         .Stop => e.stop(mut effects),
-        .Toggle => match e.state {
-            .Recording => e.stop(mut effects),
-            .Idle => e.start(mut effects),
-            .Transcribing => e.start(mut effects),
-        },
+        .Toggle => e.toggle(mut effects),
         .Status => .Status { state: e.state },
+        .KeyDown => match e.config.mode {
+            .Hold => e.start(mut effects),
+            .Toggle | .Voice => e.toggle(mut effects),
+        },
+        .KeyUp => match e.config.mode {
+            .Hold => e.stop(mut effects),
+            .Toggle => .Ignored { reason: "toggle mode" },
+            .Voice => .Ignored { reason: "voice mode" },
+        },
     }
 }
 
@@ -136,7 +243,22 @@ priv fn Engine.meter(mut e: Engine, all: bool, mut effects: Vec<Effect>) {
     }
 }
 
-priv fn Engine.audio(mut e: Engine, samples: [f32], mut effects: Vec<Effect>) {
+priv fn Engine.listen(mut e: Engine, move samples: Vec<f32>, mut effects: Vec<Effect>) {
+    let at = 0u64
+    while at < samples.len() {
+        let end = at + std.num.min(samples.len() - at, LEVEL_CHUNK)
+        let level = voice_level_from_rms(rms(samples.view_of()[at..end]))
+        effects.push(.Publish { event: .Level { level } })
+        at = end
+    }
+    effects.push(.Detect { samples })
+}
+
+priv fn Engine.audio(mut e: Engine, move samples: Vec<f32>, mut effects: Vec<Effect>) {
+    if e.listening || e.closing {
+        e.listen(move samples, mut effects)
+        return
+    }
     if !(e.state == State.Recording || e.draining) { return }
     let room = MAX_SAMPLES - e.samples.len()
     for i in 0..std.num.min(samples.len(), room) {
@@ -148,19 +270,46 @@ priv fn Engine.audio(mut e: Engine, samples: [f32], mut effects: Vec<Effect>) {
     }
 }
 
+priv fn Engine.heard(mut e: Engine, move events: Vec<VoiceEvent>, mut effects: Vec<Effect>) {
+    for event in move events {
+        match move event {
+            // Told one at a time: a single batch of audio can hold a whole utterance.
+            .Started => if e.listening && e.state != State.Recording { e.enter(.Recording, mut effects) },
+            .Ended { samples } => {
+                e.send_to_model(move samples, mut effects)
+                if e.listening { e.enter(.Listening, mut effects) }
+            },
+            .Dropped => if e.listening && e.state == State.Recording { e.enter(.Listening, mut effects) },
+        }
+    }
+    e.settle(mut effects)
+}
+
 priv fn Engine.skip_reason(e: Engine) -> Option<str> {
     if e.samples.len() < MIN_SAMPLES { return .Some("too short") }
     if !e.voiced { return .Some("no speech") }
     .None
 }
 
+priv fn Engine.report(e: Engine, message: str, mut effects: Vec<Effect>) {
+    effects.push(.Publish { event: .Failed { message: message.clone() } })
+    effects.push(.Notify { message: message.clone() })
+}
+
 priv fn Engine.capture_ended(mut e: Engine, error: Option<str>, mut effects: Vec<Effect>) {
+    if e.listening || e.closing {
+        // Listening ends by itself only when the microphone fails.
+        if e.listening {
+            e.listening = false
+            e.closing = true
+        }
+        if error is .Some(message) { e.report(message, mut effects) }
+        effects.push(.DrainDetector)
+        return
+    }
     // The source can also end by itself while we still think we are recording.
     if !(e.state == State.Recording || e.draining) { return }
-    if error is .Some(message) {
-        effects.push(.Publish { event: .Failed { message: message.clone() } })
-        effects.push(.Notify { message: message.clone() })
-    }
+    if error is .Some(message) { e.report(message, mut effects) }
     e.meter(true, mut effects)
     e.draining = false
     match e.skip_reason() {
@@ -171,8 +320,36 @@ priv fn Engine.capture_ended(mut e: Engine, error: Option<str>, mut effects: Vec
         },
         .None => {
             if e.state == State.Recording { e.enter(.Transcribing, mut effects) }
-            effects.push(.Transcribe { samples: std.mem.take(mut e.samples) })
+            e.send_to_model(std.mem.take(mut e.samples), mut effects)
         },
+    }
+}
+
+/// What to deliver for a transcript: cleaned up and spelled with the vocabulary, or a skip.
+priv fn Engine.transcribed(mut e: Engine, text: str, mut effects: Vec<Effect>) {
+    let trimmed: str = text.trim().clone()
+    if trimmed == "" {
+        effects.push(.Publish { event: .Skipped { reason: "empty transcript" } })
+        return
+    }
+    if is_only_filler(trimmed) {
+        effects.push(.Publish { event: .Skipped { reason: "filler" } })
+        return
+    }
+    let tidy: str = if e.config.cleanup { clean_transcript(trimmed, e.config.english) } else { trimmed.clone() }
+    let spelled: str = apply_vocabulary(tidy, e.config.vocabulary)
+    if spelled == "" {
+        effects.push(.Publish { event: .Skipped { reason: "filler" } })
+        return
+    }
+    effects.push(.Publish { event: .Transcript { text: spelled.clone() } })
+    effects.push(.Deliver { text: spelled })
+}
+
+priv fn Engine.configure(mut e: Engine, move config: EngineConfig, mut effects: Vec<Effect>) {
+    e.config = move config
+    if e.listening && e.config.mode != DictationMode.Voice {
+        let _ = e.stop_listening(mut effects)
     }
 }
 
@@ -180,29 +357,38 @@ priv fn Engine.capture_ended(mut e: Engine, error: Option<str>, mut effects: Vec
 pub fn Engine.handle(mut e: Engine, move input: Input, mut effects: Vec<Effect>) -> Option<Reply> {
     match move input {
         .Command { command } => return .Some(e.command(command, mut effects)),
-        .Audio { samples } => e.audio(samples.view_of(), mut effects),
+        .Configure { config } => e.configure(move config, mut effects),
+        .Audio { samples } => e.audio(move samples, mut effects),
         .CaptureEnded { error } => e.capture_ended(error, mut effects),
-        .Transcribed { text } => {
-            if e.state != State.Transcribing { return .None }
-            let trimmed: str = text.trim().clone()
-            if trimmed == "" {
-                effects.push(.Publish { event: .Skipped { reason: "empty transcript" } })
-            } else if is_only_filler(trimmed) {
-                effects.push(.Publish { event: .Skipped { reason: "filler" } })
-            } else {
-                effects.push(.Publish { event: .Transcript { text: trimmed.clone() } })
-                effects.push(.Deliver { text: trimmed })
+        .Scored { samples, probs } => if e.listening || e.closing {
+            let events: Vec<VoiceEvent> = []
+            e.segmenter.push(samples.view_of(), probs.view_of(), mut events)
+            e.heard(move events, mut effects)
+        },
+        .Drained => if e.closing {
+            let events: Vec<VoiceEvent> = []
+            e.segmenter.flush(mut events)
+            e.closing = false
+            e.heard(move events, mut effects)
+            if e.restart {
+                e.restart = false
+                let _ = e.start(mut effects)
             }
-            e.enter(.Idle, mut effects)
+        },
+        .Transcribed { text } => {
+            if e.in_flight == 0 { return .None }
+            e.in_flight -= 1
+            e.transcribed(text, mut effects)
+            e.settle(mut effects)
         },
         .TranscribeFailed { reason } => {
-            if e.state != State.Transcribing { return .None }
-            effects.push(.Publish { event: .Failed { message: reason.clone() } })
-            effects.push(.Notify { message: reason.clone() })
-            e.enter(.Idle, mut effects)
+            if e.in_flight == 0 { return .None }
+            e.in_flight -= 1
+            e.report(reason, mut effects)
+            e.settle(mut effects)
         },
         .Shutdown => {
-            if e.state == State.Recording { effects.push(.StopCapture) }
+            if e.listening || e.state == State.Recording { effects.push(.StopCapture) }
         },
     }
     .None

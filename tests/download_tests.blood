@@ -1,0 +1,63 @@
+namespace slugtale
+
+/// The three bytes "abc" and their published SHA-256.
+priv fn abc() -> ModelSpec {
+    ModelSpec {
+        file_name: "abc.gguf",
+        len: 3,
+        sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        repo: "org/repo",
+        revision: "cafe",
+    }
+}
+
+/// Writes `body` where asked, and checks the URL.
+priv layer FakeFetcher(body: str): Fetcher needs { std.sys.Fs } {
+    fn fetch(url: str, path: str, cancel: std.sync.Channel<CancelSignal>, id: str, total: u64) fails { DownloadError } {
+        if url != "https://huggingface.co/org/repo/resolve/cafe/abc.gguf" { fail DownloadError { message: url.clone() } }
+        try { std.sys.write_text(path, body)? } catch { std.sys.IoError { .. } => fail DownloadError { message: "write" } }
+        if body == "stop" { fail DownloadError { message: "cancelled" } }
+    }
+}
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn install(cancel: std.sync.Channel<CancelSignal>) -> str needs { Fetcher, std.sys.Fs } {
+    try { install_model("abc", abc(), "/models", cancel)?; "ok" } catch { DownloadError { message } => message.clone() }
+}
+
+test "a good download takes its name only after the check" {
+    let cancel = std.sync.Channel.new<CancelSignal>(0)
+    provide { std.sys.MemFs } {
+        provide { FakeFetcher("abc") } { assert install(cancel) == "ok" }
+        assert there("/models/abc.gguf") && !there("/models/abc.gguf.part")
+    }
+    std.sync.Channel.release(move cancel)
+}
+
+test "a corrupted, short or cancelled download leaves nothing" {
+    let cancel = std.sync.Channel.new<CancelSignal>(0)
+    provide { std.sys.MemFs } {
+        provide { FakeFetcher("abd") } { assert install(cancel) == "the download's SHA-256 does not match; it was deleted" }
+        provide { FakeFetcher("ab") } { assert install(cancel) == "the download is 2 bytes, expected 3" }
+        provide { FakeFetcher("stop") } { assert install(cancel) == "cancelled" }
+        assert !there("/models/abc.gguf") && !there("/models/abc.gguf.part")
+    }
+    std.sync.Channel.release(move cancel)
+}
+
+test "every catalog entry is pinned, and no two share a file" {
+    let entries = catalog()
+    entries.push(speech_detector())
+    for i in 0..entries.len() {
+        assert entries[i].spec.sha256.len() == 64 && entries[i].spec.revision.len() == 40 && entries[i].spec.len > 0
+        assert entries[i].spec.url().starts_with("https://huggingface.co/")
+        for j in 0..i {
+            assert entries[j].id != entries[i].id && entries[j].spec.stored_name() != entries[i].spec.stored_name()
+        }
+    }
+    assert entries[0].id == DEFAULT_MODEL && entries[0].spec.sha256 == parakeet_spec().sha256
+        && entries[0].spec.revision == parakeet_spec().revision
+}

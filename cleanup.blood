@@ -1,0 +1,174 @@
+/// Transcript cleanup and the vocabulary's spelling pass. Both are pure and deterministic.
+namespace slugtale
+
+/// `word` without the punctuation around it, in lower case.
+priv fn bare_word(word: str) -> str {
+    std.text.trim_bytes(std.text.ascii_lower_str(word)) { b => b < 128u8 && !std.text.is_ascii_alnum(b) }
+}
+
+/// Hesitation sounds that are words in no language.
+priv fn is_hesitation(word: str) -> bool {
+    match word {
+        "uh" | "uhm" | "umm" | "erm" | "mm" | "mmm" | "mhm" | "hmm" | "uhh" | "ummm" => true,
+        _ => false,
+    }
+}
+
+/// "um" and "er" are words in other languages (Portuguese "um", German "er").
+priv fn is_english_hesitation(word: str) -> bool {
+    match word {
+        "um" | "er" | "hm" => true,
+        _ => false,
+    }
+}
+
+priv fn ends_sentence(word: str) -> bool {
+    word.ends_with(".") || word.ends_with("!") || word.ends_with("?") || word.ends_with("…")
+}
+
+/// The first letter in upper case, unless the word already has a capital ("iPhone").
+priv fn capitalise(word: str) -> str {
+    let bytes = std.bytes.of_str(word)
+    if bytes.len() == 0 { return word.clone() }
+    for i in 0..bytes.len() {
+        if bytes[i] >= 65u8 && bytes[i] <= 90u8 { return word.clone() }
+    }
+    if !(bytes[0] >= 97u8 && bytes[0] <= 122u8) { return word.clone() }
+    let out: Vec<u8> = []
+    out.push(bytes[0] - 32u8)
+    for i in 1..bytes.len() {
+        out.push(bytes[i])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn is_punctuation_only(word: str) -> bool {
+    word == "," || word == "." || word == ";" || word == ":" || word == "!" || word == "?"
+}
+
+/// `word` without a trailing comma, semicolon or colon.
+priv fn without_pause(word: str) -> str {
+    if word.ends_with(",") || word.ends_with(";") || word.ends_with(":") {
+        let bytes = std.bytes.of_str(word)
+        return std.text.from_utf8_lossy(bytes[0..bytes.len() - 1])
+    }
+    word.clone()
+}
+
+/// Removes filler words and tidies what is left: single spaces, no space before punctuation, and
+/// a capital at the start of the text and of any sentence whose first word was removed.
+pub fn clean_transcript(text: str, english: bool) -> str {
+    let out: Vec<str> = []
+    let capital_next = true
+    for word in std.text.split_whitespace(text) {
+        let bare: str = bare_word(word)
+        if is_hesitation(bare) || (english && is_english_hesitation(bare)) {
+            // The filler's full stop ends the sentence before it.
+            if ends_sentence(word) && out.len() > 0 {
+                let last = out.len() - 1
+                if !ends_sentence(out[last]) {
+                    let mark: str = if word.ends_with("?") { "?" } else if word.ends_with("!") { "!" } else { "." }
+                    out[last] = "${without_pause(out[last])}$mark"
+                }
+                capital_next = true
+            } else if out.len() == 0 || ends_sentence(out[out.len() - 1]) {
+                capital_next = true
+            }
+            continue
+        }
+        // A lone mark joins the word before it.
+        if is_punctuation_only(word) {
+            if out.len() > 0 {
+                let last = out.len() - 1
+                out[last] = "${without_pause(out[last])}$word"
+                if ends_sentence(out[last]) { capital_next = true }
+            }
+            continue
+        }
+        let kept: str = if capital_next { capitalise(word) } else { word.clone() }
+        capital_next = false
+        out.push(kept)
+    }
+    // Nothing follows the last word, so a comma left there has no use.
+    if out.len() > 0 {
+        let last = out.len() - 1
+        let tail: str = without_pause(out[last])
+        out[last] = tail
+    }
+    std.text.join(out, " ")
+}
+
+/// Letters and digits only, in lower case: what two spellings of a term have in common.
+priv fn term_key(text: str) -> str {
+    let bytes = std.bytes.of_str(std.text.ascii_lower_str(text))
+    let out: Vec<u8> = []
+    for i in 0..bytes.len() {
+        if bytes[i] >= 128u8 || std.text.is_ascii_alnum(bytes[i]) { out.push(bytes[i]) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn is_open_mark(b: u8) -> bool { b < 128u8 && !std.text.is_ascii_alnum(b) }
+
+/// The punctuation before the first letter of `word`, and after its last.
+priv fn marks_around(word: str) -> (str, str) {
+    let bytes = std.bytes.of_str(word)
+    let start = 0u64
+    while start < bytes.len() && is_open_mark(bytes[start]) { start += 1 }
+    let end = bytes.len()
+    while end > start && is_open_mark(bytes[end - 1]) { end -= 1 }
+    (std.text.from_utf8_lossy(bytes[0..start]), std.text.from_utf8_lossy(bytes[end..bytes.len()]))
+}
+
+/// Writes every vocabulary term the way the user spells it. A term matches the same letters in
+/// any case, also when the model split them into words ("git hub" for "GitHub"), as long as no
+/// punctuation lies between them.
+pub fn apply_vocabulary(text: str, terms: Vec<str>) -> str {
+    if terms.len() == 0 { return text.clone() }
+    let words: Vec<str> = []
+    for word in std.text.split_whitespace(text) {
+        words.push(word.clone())
+    }
+    let keys: Vec<str> = []
+    let longest = 0u64
+    for i in 0..terms.len() {
+        keys.push(term_key(terms[i]))
+        let count = 0u64
+        for _part in std.text.split_whitespace(terms[i]) { count += 1 }
+        longest = std.num.max<u64>(longest, count)
+    }
+    let out: Vec<str> = []
+    let at = 0u64
+    while at < words.len() {
+        // The longest run of words that spells a term wins.
+        let found: Option<(u64, str)> = .None
+        let joined = ""
+        let width = 0u64
+        while width < longest + 2 && at + width < words.len() {
+            let (before, after) = marks_around(words[at + width])
+            if width > 0 && before != "" { break }
+            joined = "$joined${term_key(words[at + width])}"
+            width += 1
+            for i in 0..terms.len() {
+                // Joining words for a very short term would rewrite ordinary speech.
+                if keys[i] != "" && keys[i] == joined && (width == 1 || std.text.char_count(keys[i]) >= 4) {
+                    found = .Some((width, terms[i].clone()))
+                }
+            }
+            if after != "" { break }
+        }
+        match found {
+            .Some((used, term)) => {
+                let (before, _a) = marks_around(words[at])
+                let (_b, after) = marks_around(words[at + used - 1])
+                out.push("$before$term$after")
+                at += used
+            },
+            .None => {
+                out.push(words[at].clone())
+                at += 1
+            },
+        }
+    }
+    std.text.join(out, " ")
+}

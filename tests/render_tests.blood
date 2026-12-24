@@ -3,7 +3,7 @@
 namespace slugtale
 
 /// Relative to the package folder, where `blood test` runs.
-priv const RENDER_DIR: str = "docs/blood-rewrite/m3"
+priv const RENDER_DIR: str = "docs/blood-rewrite/m5"
 priv const AT: u64 = 5_000_000_000
 
 /// longwave, as in the user's colors.toml.
@@ -12,9 +12,8 @@ priv fn longwave() -> Palette {
 }
 
 priv fn model(palette: Palette) -> UiModel {
-    UiModel.new(palette, ModelInfo { file: parakeet_spec().file_name.clone(), bytes: parakeet_spec().len, backend: "vulkan" })
+    UiModel.new(palette)
 }
-
 /// A vial held at one instant, so it can be set beside the mockup drawn with the same numbers.
 priv fn held(palette: Palette, phase: BarPhase, now_ns: u64, fill: f32, speed: f32, lift: f32) -> UiModel {
     let m = model(palette)
@@ -31,10 +30,57 @@ priv fn outcome(palette: Palette, kind: Outcome, fill: f32) -> UiModel {
     held(palette, .Flash { outcome: kind, since_ns: AT }, AT + 900_000_000, fill, 0.0, 0.0)
 }
 
-priv fn settings(palette: Palette) -> UiModel {
+/// A desktop with two models downloaded, one downloading and everything but notifications ready.
+priv fn sample() -> Snapshot {
+    let rows: Vec<ModelRow> = []
+    for item in catalog() {
+        rows.push(ModelRow {
+            id: item.id.clone(), name: item.name.clone(), size: item.spec.len, speed: item.speed.clone(),
+            wer: item.wer.clone(), languages: item.languages.clone(),
+            installed: item.id == "parakeet-v2" || item.id == "parakeet-unified-en",
+            active: item.id == "parakeet-v2", recommended: item.recommended(),
+        })
+    }
+    let checks: Vec<Check> = [
+        check("microphone", "Microphone", true, true, "2 input sources", ""),
+        check("typing", "Typing", true, true, "wtype, virtual keyboard", ""),
+        check("clipboard", "Clipboard", true, true, "wl-copy", ""),
+        check("notifications", "Notifications", false, false, "notify-send is not installed", "Install libnotify"),
+        model_check("Parakeet v2", ""),
+    ]
+    let sources: Vec<MicSource> = [
+        MicSource { name: "alsa_input.pci", description: "Built-in Audio Analog Stereo", builtin: true, bluetooth: false, is_default: false },
+        MicSource { name: "bluez_input.x", description: "WH-1000XM4 Headset", builtin: false, bluetooth: true, is_default: true },
+    ]
+    let settings = Settings { mode: .Voice, vocabulary: ["Hyprland", "Slugtale", "transcribe.cpp", "Omarchy"] }
+    Snapshot {
+        settings: move settings,
+        models: move rows,
+        checks: move checks,
+        sources: move sources,
+        monitors: ["eDP-1", "DP-1"],
+        login: true,
+        backend: "vulkan",
+        downloading: "parakeet-v3",
+    }
+}
+
+priv fn settings(palette: Palette, tab: Tab) -> UiModel {
     let m = model(palette)
     m.event(.Transcript { text: "And so, my fellow Americans, ask not what your country can do for you, ask what you can do for your country." }, AT)
+    let _ = m.show(sample())
+    m.progress = .Some(Progress { id: "parakeet-v3", done: 310_000_000, total: 739_508_576 })
+    m.tab = tab
     m.open_settings()
+    m
+}
+
+priv fn multilingual(palette: Palette) -> UiModel {
+    let m = settings(palette, .Dictation)
+    m.snapshot.settings.mode = .Hold
+    for code in catalog()[2].language_choices() {
+        m.snapshot.languages.push(code.clone())
+    }
     m
 }
 
@@ -94,6 +140,7 @@ priv fn render(window: WindowKey, move shots: Vec<(str, UiModel)>, font: str = "
 
 priv fn bar_shots(theme: str, p: Palette) -> Vec<(str, UiModel)> {
     let shots: Vec<(str, UiModel)> = []
+    shots.push(("vial-listening-$theme", held(p, .Listening { since_ns: AT }, AT + 700_000_000, 7.0, 0.0, 0.0)))
     shots.push(("vial-recording-$theme", held(p, .Recording { since_ns: AT }, AT + 7_000_000_000, 19.0, 40.0, 1.0)))
     shots.push(("vial-transcribing-$theme", held(p, .Transcribing { since_ns: AT }, AT + 300_000_000, 15.0, 0.0, 0.0)))
     shots.push(("vial-typed-$theme", outcome(p, .Typed, 32.0)))
@@ -104,7 +151,11 @@ priv fn bar_shots(theme: str, p: Palette) -> Vec<(str, UiModel)> {
 
 priv fn settings_shots(theme: str, p: Palette) -> Vec<(str, UiModel)> {
     let shots: Vec<(str, UiModel)> = []
-    shots.push(("settings-$theme", settings(p)))
+    shots.push(("settings-dictation-$theme", settings(p, .Dictation)))
+    shots.push(("settings-models-$theme", settings(p, .Models)))
+    shots.push(("settings-vocabulary-$theme", settings(p, .Vocabulary)))
+    shots.push(("settings-system-$theme", settings(p, .System)))
+    shots.push(("settings-language-$theme", multilingual(p)))
     shots
 }
 

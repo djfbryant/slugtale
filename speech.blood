@@ -1,0 +1,125 @@
+/// The speech detector: scores audio for voice-activated dictation. Silero VAD through
+/// transcribe.cpp when its model is downloaded, else the voice level.
+namespace slugtale
+
+pub service SpeechDetector {
+    /// One probability for each whole `FRAME` of `samples`, carrying state from call to call.
+    fn score(samples: [f32]) -> Vec<f32>;
+    /// Forgets what was heard.
+    fn reset();
+}
+
+/// The C shim in native/shim.c. Only the detector task calls it.
+pub shareable extern service VadNative {
+    fn open(path: [u8]) -> i64 = "slug_vad_open"
+    fn close(handle: i64) = "slug_vad_close"
+    fn reset(handle: i64) = "slug_vad_reset"
+    fn score(handle: i64, samples: [f32], mut probs: [f32]) -> u64 = "slug_vad_score"
+}
+
+/// The fallback: a frame is speech when its voice level says so.
+pub layer EnergyDetector: SpeechDetector {
+    fn score(samples: [f32]) -> Vec<f32> { energy_scores(samples) }
+    fn reset() { () }
+}
+
+pub fn energy_scores(samples: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let at = 0u64
+    while at + FRAME <= samples.len() {
+        let level = voice_level_from_rms(rms(samples[at..at + FRAME]))
+        out.push(if is_voice_level(level) { 1.0f32 } else { 0.0f32 })
+        at += FRAME
+    }
+    out
+}
+
+priv fn silero_scores(handle: i64, samples: [f32]) -> Vec<f32> needs { VadNative } {
+    let count = samples.len() / FRAME
+    let probs: Vec<f32> = Vec.filled(count, 0.0f32)
+    let written = VadNative.score(handle, samples, mut probs.items.slice_mut(0, count))
+    // A failed run scores as silence.
+    probs.truncate(std.num.min(written, count))
+    while probs.len() < count {
+        probs.push(0.0f32)
+    }
+    probs
+}
+
+priv fn close_vad(handle: i64) needs { VadNative } {
+    VadNative.close(handle)
+}
+
+pub layer SileroDetector(handle: i64): SpeechDetector needs { VadNative } {
+    fn score(samples: [f32]) -> Vec<f32> { silero_scores(handle, samples) }
+    fn reset() { VadNative.reset(handle) }
+}
+
+pub enum DetectJob {
+    /// A new stretch of listening.
+    Reset,
+    Samples { samples: Vec<f32> },
+    /// Answer `Input.Drained`.
+    Drain,
+}
+
+/// Scores jobs with the provided detector until a `Reset` arrives while `want` disagrees with
+/// `silero`, or the channel closes. True means: change detectors.
+priv fn serve_detector(
+    jobs: std.sync.Channel<DetectJob>,
+    inbox: std.sync.Channel<Input>,
+    silero: bool,
+    model: str,
+) -> bool
+needs { SpeechDetector, std.sys.Fs }
+{
+    let frames = FrameBuffer {}
+    while true {
+        let job = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => break }
+        match move job {
+            .Reset => {
+                frames.clear()
+                SpeechDetector.reset()
+                // The model may have been downloaded or deleted since.
+                if model_present(model) != silero { return true }
+            },
+            .Samples { samples } => {
+                let whole = frames.push(samples.view_of())
+                if whole.len() > 0 {
+                    let probs = SpeechDetector.score(whole.view_of())
+                    let _ = inbox.send(.Scored { samples: whole, probs })
+                }
+            },
+            .Drain => { let _ = inbox.send(.Drained) },
+        }
+    }
+    false
+}
+
+priv fn model_present(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// The detector task. `model` is where the Silero model is, once downloaded.
+pub fn detector_task(jobs: std.sync.Channel<DetectJob>, inbox: std.sync.Channel<Input>, model: str)
+needs { VadNative, std.sys.Fs, std.sys.Stdio }
+{
+    let again = true
+    while again {
+        let handle = if model_present(model) { VadNative.open(std.bytes.of_str(model)) } else { 0i64 }
+        if handle > 0 {
+            std.sys.Stdio.eprintln("slugtale: speech detector: Silero VAD")
+            provide { SileroDetector(handle) } {
+                again = serve_detector(jobs, inbox, true, model)
+            }
+            close_vad(handle)
+        } else {
+            // A model that will not load is not asked for again until it changes.
+            let broken = model_present(model)
+            std.sys.Stdio.eprintln("slugtale: speech detector: voice level")
+            provide { EnergyDetector } {
+                again = serve_detector(jobs, inbox, broken, model)
+            }
+        }
+    }
+}

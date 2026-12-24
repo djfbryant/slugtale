@@ -1,0 +1,118 @@
+/// Voice-activated dictation's endpointing: which stretches of the audio are utterances. Pure;
+/// speech.blood scores the audio and the engine feeds the scores here.
+namespace slugtale
+
+/// The speech detector scores audio in frames of this many samples (32 ms).
+pub const FRAME: u64 = 512
+/// Frames in a row at or above `SPEECH_ON` before an utterance starts.
+pub const START_FRAMES: u64 = 3
+/// Frames in a row below `SPEECH_OFF` that end it: a pause of 800 ms.
+pub const PAUSE_FRAMES: u64 = 25
+/// Audio kept from before the start, so the first sound is not lost.
+pub const PREROLL_FRAMES: u64 = 10
+/// An utterance with fewer voiced frames is a click or a cough.
+pub const MIN_VOICED_FRAMES: u64 = 8
+pub const SPEECH_ON: f32 = 0.5
+pub const SPEECH_OFF: f32 = 0.35
+
+pub enum VoiceEvent {
+    Started,
+    Ended { samples: Vec<f32> },
+    /// The start was a false alarm.
+    Dropped,
+}
+
+pub struct Segmenter {
+    speaking: bool = false,
+    /// The preroll while quiet, the utterance while speaking.
+    audio: Vec<f32> = [],
+    run: u64 = 0,
+    silence: u64 = 0,
+    voiced: u64 = 0,
+}
+
+pub fn Segmenter.reset(mut s: Segmenter) {
+    s.speaking = false
+    s.audio.clear()
+    s.run = 0
+    s.silence = 0
+    s.voiced = 0
+}
+
+priv fn Segmenter.close(mut s: Segmenter, mut events: Vec<VoiceEvent>) {
+    let enough = s.voiced >= MIN_VOICED_FRAMES
+    let samples = std.mem.take(mut s.audio)
+    s.reset()
+    if enough { events.push(.Ended { samples }) } else { events.push(.Dropped) }
+}
+
+/// Keeps the last `frames` frames of the preroll.
+priv fn Segmenter.trim(mut s: Segmenter, frames: u64) {
+    let keep = frames * FRAME
+    if s.audio.len() <= keep { return }
+    let out: Vec<f32> = Vec.with_capacity(keep)
+    for i in (s.audio.len() - keep)..s.audio.len() {
+        out.push(s.audio[i])
+    }
+    s.audio = move out
+}
+
+priv fn Segmenter.frame(mut s: Segmenter, samples: [f32], prob: f32, mut events: Vec<VoiceEvent>) {
+    for i in 0..samples.len() {
+        s.audio.push(samples[i])
+    }
+    if !s.speaking {
+        s.run = if prob >= SPEECH_ON { s.run + 1 } else { 0 }
+        if s.run >= START_FRAMES {
+            s.speaking = true
+            s.voiced = s.run
+            s.silence = 0
+            events.push(.Started)
+        } else {
+            s.trim(PREROLL_FRAMES)
+        }
+        return
+    }
+    if prob >= SPEECH_ON { s.voiced += 1 }
+    s.silence = if prob < SPEECH_OFF { s.silence + 1 } else { 0 }
+    if s.silence >= PAUSE_FRAMES || s.audio.len() + FRAME > MAX_SAMPLES { s.close(mut events) }
+}
+
+/// Takes whole frames and their scores: `samples.len() == probs.len() * FRAME`.
+pub fn Segmenter.push(mut s: Segmenter, samples: [f32], probs: [f32], mut events: Vec<VoiceEvent>) {
+    for i in 0..probs.len() {
+        let start = i * FRAME
+        if start + FRAME > samples.len() { break }
+        s.frame(samples[start..start + FRAME], probs[i], mut events)
+    }
+}
+
+/// Ends an utterance under way, when listening stops.
+pub fn Segmenter.flush(mut s: Segmenter, mut events: Vec<VoiceEvent>) {
+    if s.speaking { s.close(mut events) }
+    s.reset()
+}
+
+/// Collects audio of any chunk size into whole frames.
+pub struct FrameBuffer {
+    pending: Vec<f32> = [],
+}
+
+pub fn FrameBuffer.clear(mut b: FrameBuffer) {
+    b.pending.clear()
+}
+
+/// Adds `samples` and takes every whole frame now held.
+pub fn FrameBuffer.push(mut b: FrameBuffer, samples: [f32]) -> Vec<f32> {
+    for i in 0..samples.len() {
+        b.pending.push(samples[i])
+    }
+    let whole = (b.pending.len() / FRAME) * FRAME
+    let out: Vec<f32> = Vec.with_capacity(whole)
+    let rest: Vec<f32> = []
+    for i in 0..b.pending.len() {
+        if i < whole { out.push(b.pending[i]) } else { rest.push(b.pending[i]) }
+    }
+    b.pending = move rest
+    out
+}

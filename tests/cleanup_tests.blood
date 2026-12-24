@@ -1,0 +1,34 @@
+namespace slugtale
+
+test "filler words go, and the sentence starts with a capital" {
+    assert clean_transcript("Um, send the email.", true) == "Send the email."
+    assert clean_transcript("So, uh, we ship it, erm.", true) == "So, we ship it."
+    assert clean_transcript("Done. Um, next one.", true) == "Done. Next one."
+    assert clean_transcript("I think, um.", true) == "I think."
+    assert clean_transcript("Uh um hmm", true) == ""
+}
+
+test "spacing and stray punctuation are tidied" {
+    assert clean_transcript("  hello   there ,  friend . ", true) == "Hello there, friend."
+}
+
+test "words that only look like fillers stay" {
+    assert clean_transcript("Ah, the umbrella is here.", true) == "Ah, the umbrella is here."
+    assert clean_transcript("iPhone sales rose.", true) == "iPhone sales rose."
+    // German "er" and Portuguese "um" are words.
+    assert clean_transcript("Dann kam er.", false) == "Dann kam er."
+    assert clean_transcript("um dia, uh, bom", false) == "Um dia, bom"
+}
+
+test "vocabulary terms take the user's spelling, joined words included" {
+    let terms: Vec<str> = ["GitHub", "Hyprland", "Slugtale", "Visual Studio Code"]
+    assert apply_vocabulary("Push it to git hub.", terms) == "Push it to GitHub."
+    assert apply_vocabulary("(hypr-land) and SLUGTALE, now", terms) == "(Hyprland) and Slugtale, now"
+    assert apply_vocabulary("open visual studio code please", terms) == "open Visual Studio Code please"
+}
+
+test "punctuation between words keeps them apart, and short terms are never joined" {
+    let terms: Vec<str> = ["GitHub", "AI"]
+    assert apply_vocabulary("I use git, hub caps", terms) == "I use git, hub caps"
+    assert apply_vocabulary("a i and ai", terms) == "a i and AI"
+}

@@ -21,6 +21,8 @@ pub enum Outcome {
 @derive(std.Eq, std.Show, Copy)
 pub enum BarPhase {
     Hidden,
+    /// Voice mode: the microphone is open, waiting for speech.
+    Listening { since_ns: u64 },
     Recording { since_ns: u64 },
     Transcribing { since_ns: u64 },
     Flash { outcome: Outcome, since_ns: u64 },
@@ -28,6 +30,7 @@ pub enum BarPhase {
 
 @derive(std.Eq, std.Show, Copy)
 pub enum VialState {
+    Listening,
     Recording,
     Transcribing,
     Typed,
@@ -72,6 +75,8 @@ pub struct BarModel {
     /// Opacity and drop when the enter or exit under way began.
     from_alpha: f32 = 0.0,
     from_drop: f32 = 7.0,
+    /// Voice mode is listening, so the bar stays once a flash is over.
+    listening: bool = false,
 }
 
 pub fn BarModel.new() -> BarModel {
@@ -145,6 +150,7 @@ priv fn BarModel.leave(mut m: BarModel) {
 priv fn BarModel.target(m: BarModel) -> f32 {
     match m.phase {
         .Hidden => 0.0,
+        .Listening { .. } => if m.leaving_ns is .None { 6.0f32 + 6.0f32 * m.level } else { 0.0f32 },
         .Recording { .. } => if m.leaving_ns is .None { 5.0f32 + 21.0f32 * m.level } else { 0.0f32 },
         .Transcribing { .. } => if m.leaving_ns is .None { 15.0 } else { 0.0 },
         .Flash { outcome, .. } => if outcome == Outcome.Typed { 32.0 } else { 0.0 },
@@ -216,15 +222,27 @@ pub fn BarModel.apply(mut m: BarModel, event: EngineEvent, now_ns: u64) {
     m.tick(now_ns)
     match event {
         .StateChanged { state } => match state {
+            .Listening => {
+                m.listening = true
+                // A flash says its piece first.
+                if !(m.phase is .Flash) {
+                    m.enter()
+                    m.phase = .Listening { since_ns: m.now_ns }
+                }
+            },
             .Recording => m.start_recording(),
             .Transcribing => {
+                m.listening = false
                 m.enter()
                 m.phase = .Transcribing { since_ns: m.now_ns }
             },
             // A flash outlives the return to idle; anything else is over.
-            .Idle => if !(m.phase is .Flash) { m.leave() },
+            .Idle => {
+                m.listening = false
+                if !(m.phase is .Flash) { m.leave() }
+            },
         },
-        .Level { level } => if m.phase is .Recording {
+        .Level { level } => if m.phase is .Recording || m.phase is .Listening {
             m.level = std.f32.min(std.f32.max(level, 0.0f32), 1.0f32)
             if is_voice_level(level) { m.voiced_until_ns = m.now_ns + VOICE_HOLD_NS }
         },
@@ -239,7 +257,9 @@ pub fn BarModel.apply(mut m: BarModel, event: EngineEvent, now_ns: u64) {
 pub fn BarModel.tick(mut m: BarModel, now_ns: u64) {
     m.step(now_ns)
     if m.phase is .Flash { since_ns, .. } {
-        if m.now_ns >= since_ns + FLASH_NS { m.leave() }
+        if m.now_ns >= since_ns + FLASH_NS {
+            if m.listening { m.phase = .Listening { since_ns: m.now_ns } } else { m.leave() }
+        }
     }
     if m.leaving_ns is .Some(since) {
         if m.now_ns >= since + EXIT_NS {
@@ -257,6 +277,7 @@ priv fn seconds_since(now: u64, since: u64) -> f32 {
 pub fn BarModel.frame(m: BarModel) -> Vial {
     let (state, since) = match m.phase {
         .Hidden => (VialState.Recording, m.now_ns),
+        .Listening { since_ns } => (VialState.Listening, since_ns),
         .Recording { since_ns } => (VialState.Recording, since_ns),
         .Transcribing { since_ns } => (VialState.Transcribing, since_ns),
         .Flash { outcome, since_ns } => (match outcome {

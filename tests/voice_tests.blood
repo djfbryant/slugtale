@@ -1,0 +1,64 @@
+namespace slugtale
+
+/// Feeds `count` frames scoring `prob` and says what happened, one word each.
+priv fn scores(mut s: Segmenter, count: u64, prob: f32) -> str {
+    let out = ""
+    for _ in 0..count {
+        let samples: Vec<f32> = Vec.filled(FRAME, 0.0f32)
+        let probs: Vec<f32> = [prob]
+        let events: Vec<VoiceEvent> = []
+        s.push(samples.view_of(), probs.view_of(), mut events)
+        for event in events {
+            let word: str = match event {
+                .Started => "started ",
+                .Ended { samples } => "ended(${samples.len() / FRAME}) ",
+                .Dropped => "dropped ",
+            }
+            out = "$out$word"
+        }
+    }
+    out.trim().clone()
+}
+
+test "speech starts after three frames and a pause ends it, with the preroll" {
+    let s = Segmenter {}
+    assert scores(mut s, 40, 0.0) == ""
+    assert scores(mut s, 2, 0.9) == ""
+    assert scores(mut s, 1, 0.9) == "started"
+    assert scores(mut s, 20, 0.9) == ""
+    assert scores(mut s, PAUSE_FRAMES - 1, 0.1) == ""
+    // 10 of preroll, the frame that started it, 20 voiced and 25 quiet.
+    assert scores(mut s, 1, 0.1) == "ended(56)"
+}
+
+test "a click is dropped" {
+    let s = Segmenter {}
+    assert scores(mut s, 3, 0.9) == "started"
+    assert scores(mut s, PAUSE_FRAMES, 0.0) == "dropped"
+}
+
+test "a short dip does not split an utterance, and stopping flushes it" {
+    let s = Segmenter {}
+    let _ = scores(mut s, 10, 0.9)
+    assert scores(mut s, 10, 0.1) == ""
+    assert scores(mut s, 5, 0.9) == ""
+    let events: Vec<VoiceEvent> = []
+    s.flush(mut events)
+    assert events.len() == 1 && events[0] is .Ended { .. }
+    assert !s.speaking
+}
+
+test "frames are whole whatever the chunk size" {
+    let b = FrameBuffer {}
+    let chunk: Vec<f32> = Vec.filled(300, 0.0f32)
+    assert b.push(chunk.view_of()).len() == 0
+    assert b.push(chunk.view_of()).len() == 512
+    assert b.pending.len() == 88
+}
+
+test "the fallback detector scores by voice level" {
+    let samples: Vec<f32> = Vec.filled(512, 0.1f32)
+    for _ in 0..512 { samples.push(0.001f32) }
+    let probs = energy_scores(samples.view_of())
+    assert probs.len() == 2 && probs[0] == 1.0f32 && probs[1] == 0.0f32
+}

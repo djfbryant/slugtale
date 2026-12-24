@@ -3,9 +3,30 @@ namespace slugtale
 
 /// The exact file a model must be.
 pub struct ModelSpec {
+    /// The file's name in its Hugging Face repository.
     file_name: str,
     len: u64,
     sha256: str,
+    repo: str = "",
+    revision: str = "",
+    /// The name it is kept under, when the repository's is not unique; else empty.
+    local_name: str = "",
+}
+
+pub fn ModelSpec.duplicate(s: ModelSpec) -> ModelSpec {
+    ModelSpec {
+        file_name: s.file_name.clone(), len: s.len, sha256: s.sha256.clone(), repo: s.repo.clone(),
+        revision: s.revision.clone(), local_name: s.local_name.clone(),
+    }
+}
+
+pub fn ModelSpec.stored_name(s: ModelSpec) -> str {
+    if s.local_name == "" { s.file_name.clone() } else { s.local_name.clone() }
+}
+
+/// Where the file is downloaded from, pinned to one revision.
+pub fn ModelSpec.url(s: ModelSpec) -> str {
+    "https://huggingface.co/${s.repo}/resolve/${s.revision}/${s.file_name}"
 }
 
 pub fn parakeet_spec() -> ModelSpec {
@@ -13,11 +34,25 @@ pub fn parakeet_spec() -> ModelSpec {
         file_name: "parakeet-tdt-0.6b-v2-Q8_0.gguf",
         len: 729_574_912,
         sha256: "f0d0e99cebb6d3b83f1f7069b82b5d3c2e39a54545b0da039cb4bafd9c4e5caa",
+        repo: "handy-computer/parakeet-tdt-0.6b-v2-gguf",
+        revision: "07cee0616125a08ef619729bb47f40ef747e4bc4",
     }
 }
 
+/// `$XDG_DATA_HOME/slugtale/models`, else under `~/.local/share`.
+pub fn models_dir(home: str, data_home: str) -> str {
+    let base: str = if data_home.starts_with("/") { data_home.clone() } else { "$home/.local/share" }
+    "$base/slugtale/models"
+}
+
+/// `$XDG_CONFIG_HOME/slugtale/settings.toml`, else under `~/.config`.
+pub fn settings_path(home: str, config_home: str) -> str {
+    let base: str = if config_home.starts_with("/") { config_home.clone() } else { "$home/.config" }
+    "$base/slugtale/settings.toml"
+}
+
 pub fn default_model_path(home: str, spec: ModelSpec) -> str {
-    "$home/.local/share/slugtale/models/${spec.file_name}"
+    "${models_dir(home, "")}/${spec.stored_name()}"
 }
 
 @derive(std.Eq, std.Show)

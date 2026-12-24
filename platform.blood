@@ -1,0 +1,301 @@
+/// What the desktop must provide for dictation, the microphones it has, its outputs and launching
+/// at login. Each is a service, with a Linux layer and a fake for tests.
+namespace slugtale
+
+// --- Readiness ---
+
+@derive(std.Eq, std.Show)
+pub struct Check {
+    /// "microphone", "typing", "clipboard", "notifications", "model", ...
+    id: str,
+    name: str,
+    ok: bool,
+    /// Dictation is refused while a required check fails.
+    required: bool,
+    /// What was found.
+    detail: str,
+    /// How to fix it; empty when ok.
+    hint: str,
+}
+
+pub fn copy_checks(checks: Vec<Check>) -> Vec<Check> {
+    let out: Vec<Check> = []
+    for i in 0..checks.len() {
+        out.push(checks[i].clone())
+    }
+    out
+}
+
+pub fn check(id: str, name: str, ok: bool, required: bool, detail: str, hint: str) -> Check {
+    let shown: str = if ok { "" } else { hint.clone() }
+    Check { id: id.clone(), name: name.clone(), ok, required, detail: detail.clone(), hint: shown }
+}
+
+pub service Platform {
+    /// What this desktop provides. `typing` false (--dry-run) makes typing and clipboard optional.
+    fn checks(typing: bool) -> Vec<Check>;
+}
+
+/// The model's readiness: `problem` is empty when it is loaded.
+pub fn model_check(name: str, problem: str) -> Check {
+    check("model", "Speech model", problem == "", true,
+        if problem == "" { name.clone() } else { problem.clone() },
+        "Download it under Models, or run `slugtale download`")
+}
+
+/// Why dictation is refused: the first required check that fails. Empty when none does.
+pub fn blocked_message(checks: Vec<Check>) -> str {
+    for i in 0..checks.len() {
+        if checks[i].required && !checks[i].ok {
+            return "${checks[i].name}: ${checks[i].detail}. ${checks[i].hint}"
+        }
+    }
+    ""
+}
+
+pub fn check_lines(checks: Vec<Check>) -> str {
+    let out = ""
+    for i in 0..checks.len() {
+        let mark: str = if checks[i].ok { "ok     " } else if checks[i].required { "MISSING" } else { "warn   " }
+        let hint: str = if checks[i].hint == "" { "" } else { " — ${checks[i].hint}" }
+        let comma: str = if i == 0 { "" } else { "\n" }
+        out = "$out$comma$mark ${checks[i].name}: ${checks[i].detail}$hint"
+    }
+    out
+}
+
+/// Runs a tool and answers its output, or `None` when it cannot run or fails.
+pub fn tool_output(program: str, args: [str]) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.timeout(mut cmd, 3_000_000_000)
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        match out.status {
+            .Code { code } => if code == 0 { .Some(out.stdout.clone()) } else { .None },
+            _ => .None,
+        }
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn installed(tool: str) -> bool needs { std.sys.Process } {
+    tool_output("sh", ["-c", "command -v $tool"]) is .Some(_)
+}
+
+priv fn linux_checks(typing: bool, wayland: bool) -> Vec<Check> needs { std.sys.Process } {
+    let out: Vec<Check> = []
+    let sources = list_sources()
+    let recorder = installed("pw-record")
+    out.push(check("microphone", "Microphone", recorder && sources.len() > 0, true,
+        if !recorder { "pw-record is not installed" }
+            else if sources.len() == 0 { "PipeWire has no input source" }
+            else if sources.len() == 1 { sources[0].description.clone() }
+            else { "${sources.len()} input sources" },
+        "Plug in or enable a microphone; install pipewire and libpulse"))
+    // `wtype -s 1` only creates the virtual keyboard and waits 1 ms: it types nothing.
+    let has_wtype = installed("wtype")
+    // --dry-run touches nothing, so it makes no keyboard either.
+    let keyboard = has_wtype && wayland && (!typing || tool_output("wtype", ["-s", "1"]) is .Some(_))
+    out.push(check("typing", "Typing", keyboard, typing,
+        if !has_wtype { "wtype is not installed" }
+            else if !wayland { "no Wayland display" }
+            else if !keyboard { "the compositor refused a virtual keyboard" }
+            else { "wtype, virtual keyboard" },
+        "Install wtype and run Slugtale inside a Wayland session with virtual-keyboard support"))
+    let clipboard = installed("wl-copy") && wayland
+    out.push(check("clipboard", "Clipboard", clipboard, typing,
+        if clipboard { "wl-copy" } else if !wayland { "no Wayland display" } else { "wl-copy is not installed" },
+        "Install wl-clipboard and run Slugtale inside a Wayland session"))
+    let notify = installed("notify-send")
+    out.push(check("notifications", "Notifications", notify, false,
+        if notify { "notify-send" } else { "notify-send is not installed" }, "Install libnotify"))
+    out
+}
+
+/// `wayland` is whether there is a display; the environment is read before the tasks start.
+pub layer LinuxPlatform(wayland: bool): Platform needs { std.sys.Process } {
+    fn checks(typing: bool) -> Vec<Check> { linux_checks(typing, wayland) }
+}
+
+priv fn unported(id: str, name: str, hint: str) -> Check {
+    check(id, name, false, true, "not yet checked on this system", hint)
+}
+
+/// Not ported yet: the permissions macOS will ask for.
+pub layer MacosPlatform: Platform {
+    fn checks(typing: bool) -> Vec<Check> {
+        [
+            unported("microphone", "Microphone", "System Settings > Privacy & Security > Microphone"),
+            unported("accessibility", "Accessibility", "System Settings > Privacy & Security > Accessibility"),
+            unported("input-monitoring", "Input Monitoring", "System Settings > Privacy & Security > Input Monitoring"),
+        ]
+    }
+}
+
+/// Not ported yet: Windows' microphone privacy switch.
+pub layer WindowsPlatform: Platform {
+    fn checks(typing: bool) -> Vec<Check> {
+        [unported("microphone", "Microphone", "Settings > Privacy & security > Microphone")]
+    }
+}
+
+pub layer FakePlatform(checks_now: Vec<Check>): Platform {
+    fn checks(typing: bool) -> Vec<Check> { copy_checks(checks_now) }
+}
+
+// --- Microphones ---
+
+@derive(std.Eq, std.Show)
+pub struct MicSource {
+    /// PipeWire's node name, what `pw-record --target` takes.
+    name: str,
+    description: str,
+    builtin: bool,
+    bluetooth: bool,
+    is_default: bool,
+}
+
+pub fn copy_sources(sources: Vec<MicSource>) -> Vec<MicSource> {
+    let out: Vec<MicSource> = []
+    for i in 0..sources.len() {
+        out.push(sources[i].clone())
+    }
+    out
+}
+
+priv fn field(v: std.json.Value, key: str) -> str {
+    try {
+        match v.get(key)? {
+            .Str { value } => value.clone(),
+            _ => "",
+        }
+    } catch {
+        std.NotFound {} => "",
+    }
+}
+
+/// The microphones in `pactl -f json list sources`, without the monitors of outputs.
+pub fn parse_sources(json: str, default_name: str) -> Vec<MicSource> {
+    let out: Vec<MicSource> = []
+    let doc = try { std.json.decode_value_bytes(std.bytes.of_str(json), 64)? } catch {
+        std.json.Bad { .. } => return out,
+    }
+    if doc is .List { items } {
+        for i in 0..items.len() {
+            let name = field(items[i], "name")
+            if name == "" || name.ends_with(".monitor") { continue }
+            let props: std.json.Value = try { items[i].get("properties")?.clone() } catch { std.NotFound {} => .Null }
+            if field(props, "device.class") == "monitor" { continue }
+            let bluetooth = name.starts_with("bluez") || field(props, "device.bus") == "bluetooth"
+                || field(props, "device.api") == "bluez5"
+            let form = field(props, "device.form_factor")
+            let builtin = !bluetooth && (form == "internal"
+                || (field(props, "device.bus") == "pci" && form != "webcam"))
+            let described = field(items[i], "description")
+            let description: str = if described == "" { name.clone() } else { described }
+            out.push(MicSource {
+                name: name.clone(), description, builtin, bluetooth, is_default: name == default_name,
+            })
+        }
+    }
+    out
+}
+
+/// The source to record from; empty leaves it to PipeWire's default. A chosen microphone that is
+/// gone counts as none chosen.
+pub fn choose_source(sources: Vec<MicSource>, chosen: str, prefer_builtin: bool) -> str {
+    for i in 0..sources.len() {
+        if sources[i].name == chosen { return chosen.clone() }
+    }
+    if prefer_builtin {
+        for i in 0..sources.len() {
+            if sources[i].is_default && sources[i].bluetooth {
+                for j in 0..sources.len() {
+                    if sources[j].builtin { return sources[j].name.clone() }
+                }
+            }
+        }
+    }
+    ""
+}
+
+pub service Sources {
+    fn list() -> Vec<MicSource>;
+}
+
+fn list_sources() -> Vec<MicSource> needs { std.sys.Process } {
+    let json: str = tool_output("pactl", ["-f", "json", "list", "sources"]) ?? "[]"
+    let default_name: str = tool_output("pactl", ["get-default-source"]) ?? ""
+    let trimmed: str = default_name.trim()
+    parse_sources(json, trimmed)
+}
+
+pub layer PulseSources: Sources needs { std.sys.Process } {
+    fn list() -> Vec<MicSource> { list_sources() }
+}
+
+pub layer FakeSources(sources: Vec<MicSource>): Sources {
+    fn list() -> Vec<MicSource> { copy_sources(sources) }
+}
+
+// --- Launch at login ---
+
+pub service LoginItem {
+    fn enabled() -> bool;
+    fn set(on: bool) fails { SideEffectError };
+}
+
+/// The systemd user unit installed from contrib/slugtale.service.
+pub layer SystemdLogin: LoginItem needs { std.sys.Process } {
+    fn enabled() -> bool { tool_output("systemctl", ["--user", "is-enabled", "slugtale.service"]) is .Some(_) }
+
+    fn set(on: bool) fails { SideEffectError } {
+        let verb: str = if on { "enable" } else { "disable" }
+        if tool_output("systemctl", ["--user", verb.clone(), "slugtale.service"]) is .None {
+            fail SideEffectError { message: "systemctl --user $verb slugtale.service failed; is the unit installed?" }
+        }
+    }
+}
+
+/// --dry-run: says what would change.
+pub layer DryRunLogin: LoginItem needs { std.sys.Stdio } {
+    fn enabled() -> bool { false }
+
+    fn set(on: bool) fails { SideEffectError } {
+        std.sys.Stdio.eprintln("slugtale: dry run, would set launch at login to $on")
+    }
+}
+
+// --- Outputs ---
+
+/// native/shim.c: the Wayland outputs' names, in the order `ui` counts them.
+pub shareable extern service Outputs {
+    fn names(mut out: [u8]) -> u64 = "slug_outputs"
+}
+
+pub service Monitors {
+    fn list() -> Vec<str>;
+}
+
+pub layer WaylandMonitors: Monitors needs { Outputs } {
+    fn list() -> Vec<str> { output_names() }
+}
+
+priv fn output_names() -> Vec<str> needs { Outputs } {
+    let buffer: Vec<u8> = Vec.filled(1024, 0u8)
+    let len = Outputs.names(mut buffer.items.slice_mut(0, 1024))
+    buffer.truncate(std.num.min(len, 1024))
+    let out: Vec<str> = []
+    for name in std.text.split_whitespace(std.text.from_utf8_lossy(buffer.view_of())) {
+        out.push(name.clone())
+    }
+    out
+}
+
+pub layer FakeMonitors(names: Vec<str>): Monitors {
+    fn list() -> Vec<str> { copy_terms(names) }
+}

@@ -16,6 +16,8 @@ esac
 
 work=$(mktemp -d)
 export SLUGTALE_SOCKET=$work/slugtale.sock
+# Never the user's settings.
+export XDG_CONFIG_HOME=$work/config
 failures=0
 pids=()
 cleanup() {

@@ -3,9 +3,11 @@
 # omarchy:summary=Record dictation using Slugtale (Blood)
 # omarchy:args=<start|stop|toggle>
 
-# The slugtale daemon types the transcript into the focused window itself, so
-# stop only has to end the recording. Its clients exit nonzero when no daemon
-# answers.
+# The slugtale daemon types the transcript into the focused window itself. start
+# and stop are the dictation key going down and up, so they are passed on as
+# `key down` and `key up`; the daemon reads them according to its dictation mode
+# (hold, toggle or voice activated). The clients exit nonzero when no daemon
+# answers or a readiness check blocks dictation.
 
 daemon_up() {
   slugtale status >/dev/null 2>&1
@@ -22,12 +24,23 @@ ensure_daemon() {
   return 1
 }
 
+# omarchy-dictation-use calls stop to shut this backend down before switching
+# to another. That must close the microphone in every mode, which `key up` does
+# not do.
+switching_away() {
+  tr '\0' ' ' 2>/dev/null <"/proc/$PPID/cmdline" | grep -q 'omarchy-dictation-use'
+}
+
 case "${1:-}" in
-  start) ensure_daemon && slugtale start >/dev/null ;;
+  start) ensure_daemon && slugtale key down >/dev/null ;;
   stop)
     # Nothing to stop when the daemon isn't running.
     daemon_up || exit 0
-    slugtale stop >/dev/null
+    if switching_away; then
+      slugtale stop >/dev/null
+    else
+      slugtale key up >/dev/null
+    fi
     ;;
   toggle) ensure_daemon && slugtale toggle >/dev/null ;;
   *) echo "Usage: omarchy dictation slugtale <start|stop|toggle>" >&2; exit 1 ;;

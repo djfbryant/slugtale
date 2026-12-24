@@ -1,0 +1,39 @@
+namespace slugtale
+
+priv const PACTL: str = "[{\"name\":\"alsa_output.pci.analog-stereo.monitor\",\"description\":\"Monitor\",\"properties\":{\"device.class\":\"monitor\"}},{\"name\":\"alsa_input.pci-0000_00_1f.3.analog-stereo\",\"description\":\"Built-in Audio\",\"properties\":{\"device.bus\":\"pci\"}},{\"name\":\"bluez_input.AA_BB\",\"description\":\"Headset\",\"properties\":{\"device.api\":\"bluez5\"}}]"
+
+test "pactl's sources are read without the monitors" {
+    let sources = parse_sources(PACTL, "bluez_input.AA_BB")
+    assert sources.len() == 2
+    assert sources[0].builtin && !sources[0].bluetooth && !sources[0].is_default
+    assert sources[1].bluetooth && sources[1].is_default
+    assert parse_sources("not json", "").len() == 0
+}
+
+test "the built-in microphone is preferred only over a Bluetooth default" {
+    let sources = parse_sources(PACTL, "bluez_input.AA_BB")
+    assert choose_source(sources, "", true) == "alsa_input.pci-0000_00_1f.3.analog-stereo"
+    assert choose_source(sources, "", false) == ""
+    assert choose_source(sources, "bluez_input.AA_BB", true) == "bluez_input.AA_BB"
+    assert choose_source(sources, "gone", false) == ""
+    assert choose_source(parse_sources(PACTL, "alsa_input.pci-0000_00_1f.3.analog-stereo"), "", true) == ""
+}
+
+test "only a failed required check blocks dictation" {
+    let checks: Vec<Check> = [check("notifications", "Notifications", false, false, "none", "Install libnotify")]
+    assert blocked_message(checks) == ""
+    checks.push(check("typing", "Typing", false, true, "no wtype", "Install wtype"))
+    assert blocked_message(checks) == "Typing: no wtype. Install wtype"
+    assert check_lines(checks).contains("MISSING Typing: no wtype")
+}
+
+test "unported systems report their permissions" {
+    provide { MacosPlatform } { assert Platform.checks(true).len() == 3 }
+    provide { WindowsPlatform } { assert Platform.checks(true)[0].id == "microphone" }
+}
+
+test "the bar is placed by position and monitor" {
+    let monitors: Vec<str> = ["eDP-1", "DP-1"]
+    assert bar_placement(.BottomCenter, "", monitors) == (2u32, BAR_MARGIN, 0i32, 4_294_967_295u32)
+    assert bar_placement(.BottomRight, "DP-1", monitors) == (10u32, BAR_MARGIN, SIDE_MARGIN, 1u32)
+}

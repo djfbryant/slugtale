@@ -4,17 +4,21 @@
 
 set -e
 
-model="$HOME/.local/share/slugtale/models/parakeet-tdt-0.6b-v2-Q8_0.gguf"
 if ! command -v slugtale >/dev/null; then
   echo "slugtale is not installed in ~/.local/bin." >&2
   exit 1
 fi
-if [[ ! -f $model ]]; then
-  echo "The Parakeet model is missing: $model" >&2
-  exit 1
-fi
-
 echo "Starting Slugtale dictation..."
 systemctl --user enable --now slugtale.service
 omarchy-dictation-use slugtale
-omarchy-notification-send -g "Slugtale is ready" "Hold Ctrl + \` to dictate." -t 10000
+# The daemon takes a moment to answer, and `check` exits 0 whatever it finds.
+for _ in $(seq 50); do
+  report=$(slugtale check 2>/dev/null) && break
+  sleep 0.1
+done
+if [[ -n ${report:-} && $report != *MISSING* ]]; then
+  message="Hold Ctrl + \` to dictate."
+else
+  message="Run 'slugtale check' to see what is missing. Models are under Settings."
+fi
+omarchy-notification-send -g "Slugtale is ready" "$message" -t 10000

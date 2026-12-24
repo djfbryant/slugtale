@@ -18,7 +18,7 @@ Package {
             // libdbus, for native/tray.c (the tray icon).
             c_flags: ["-I/usr/include/dbus-1.0", "-I/usr/lib/dbus-1.0/include"]
             lib_dirs: ["native/transcribe/lib"]
-            libs: ["slugtranscribe", "dbus-1"]
+            libs: ["slugtranscribe", "dbus-1", "wayland-client"]
         }
     }
 }

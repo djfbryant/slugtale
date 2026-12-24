@@ -1,6 +1,20 @@
-/// The three tasks that run an Engine: capture, engine and transcription. They share only
-/// channels, so whoever owns the main thread (the socket server, later a UI) just sends commands.
+/// The tasks that run an Engine: capture, engine, speech detection and transcription. They share
+/// only channels, so whoever owns the main thread just sends commands.
 namespace slugtale
+
+/// Work for the model task.
+pub enum Job {
+    Transcribe { samples: Vec<f32>, hints: Hints },
+    /// Replace the loaded model.
+    Load { id: str, path: str, spec: ModelSpec },
+}
+
+/// A model to load.
+pub struct LoadRequest {
+    id: str,
+    path: str,
+    spec: ModelSpec,
+}
 
 pub linear struct Channels {
     /// Everything the engine reacts to.
@@ -8,7 +22,8 @@ pub linear struct Channels {
     /// One reply per `Input.Command`, in order.
     replies: std.sync.Channel<Reply>,
     capture: std.sync.Channel<CaptureControl>,
-    jobs: std.sync.Channel<Vec<f32>>,
+    jobs: std.sync.Channel<Job>,
+    detect: std.sync.Channel<DetectJob>,
 }
 
 /// All unbounded: no task ever blocks on another to send.
@@ -17,50 +32,97 @@ pub fn Channels.new() -> Channels {
         inbox: std.sync.Channel.new<Input>(0),
         replies: std.sync.Channel.new<Reply>(0),
         capture: std.sync.Channel.new<CaptureControl>(0),
-        jobs: std.sync.Channel.new<Vec<f32>>(0),
+        jobs: std.sync.Channel.new<Job>(0),
+        detect: std.sync.Channel.new<DetectJob>(0),
     }
 }
 
 /// Call after every task using the channels has been joined.
 pub fn Channels.release(move ch: Channels) {
-    let Channels { inbox, replies, capture, jobs } = move ch
+    let Channels { inbox, replies, capture, jobs, detect } = move ch
     std.sync.Channel.close_drain(move inbox) { move item => let _ = item }
     std.sync.Channel.close_drain(move replies) { move item => let _ = item }
     std.sync.Channel.close_drain(move capture) { move item => let _ = item }
     std.sync.Channel.close_drain(move jobs) { move item => let _ = item }
+    std.sync.Channel.close_drain(move detect) { move item => let _ = item }
 }
 
 /// Records each time the engine asks, until the control channel closes.
-pub fn capture_loop(capture: std.sync.Channel<CaptureControl>, inbox: std.sync.Channel<Input>) needs { Mic } {
+pub fn capture_loop(capture: std.sync.Channel<CaptureControl>, inbox: std.sync.Channel<Input>)
+needs { Mic, Sources }
+{
     while true {
         let message = try { capture.recv()? } catch { std.sync.ChannelClosed {} => break }
-        // A Stop with no recording running (the source had already failed) means nothing.
-        if message == CaptureControl.Stop { continue }
-        let error: Option<str> = try { Mic.record(capture, inbox)?; .None } catch {
-            SideEffectError { message } => .Some(message),
+        match move message {
+            // A Stop with no recording running (the source had already failed) means nothing.
+            .Stop => (),
+            .Start { microphone, prefer_builtin } => {
+                let source = choose_source(Sources.list(), microphone, prefer_builtin)
+                let error: Option<str> = try { Mic.record(source, capture, inbox)?; .None } catch {
+                    SideEffectError { message } => .Some(message),
+                }
+                let _ = inbox.send(.CaptureEnded { error })
+            },
         }
-        let _ = inbox.send(.CaptureEnded { error })
     }
 }
 
-/// The one task that uses the Transcriber session.
-pub fn transcribe_loop(jobs: std.sync.Channel<Vec<f32>>, inbox: std.sync.Channel<Input>) needs { Transcriber } {
+priv fn joined_terms(terms: Vec<str>) -> str {
+    std.text.join(copy_terms(terms), "\n")
+}
+
+/// Answers transcription jobs with the provided model until a new one is asked for, or the channel
+/// closes (`None`).
+pub fn transcribe_loop(jobs: std.sync.Channel<Job>, inbox: std.sync.Channel<Input>) -> Option<LoadRequest>
+needs { Transcriber }
+{
     while true {
-        let samples = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => break }
-        let result: Input = try { .Transcribed { text: Transcriber.transcribe(samples.view_of())? } } catch {
-            e => .TranscribeFailed { reason: e.message() },
+        let job = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => break }
+        match move job {
+            .Load { id, path, spec } => return .Some(LoadRequest { id, path, spec }),
+            .Transcribe { samples, hints } => {
+                let vocabulary = joined_terms(hints.vocabulary)
+                let result: Input = try {
+                    .Transcribed { text: Transcriber.transcribe(samples.view_of(), hints.language, vocabulary)? }
+                } catch {
+                    e => .TranscribeFailed { reason: e.message() },
+                }
+                let _ = inbox.send(move result)
+            },
         }
-        let _ = inbox.send(move result)
     }
+    .None
 }
 
-priv fn perform(move effect: Effect, capture: std.sync.Channel<CaptureControl>, jobs: std.sync.Channel<Vec<f32>>)
+/// With no model loaded: every transcription fails, until a load is asked for.
+pub fn await_model(jobs: std.sync.Channel<Job>, inbox: std.sync.Channel<Input>) -> Option<LoadRequest> {
+    while true {
+        let job = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => break }
+        match move job {
+            .Load { id, path, spec } => return .Some(LoadRequest { id, path, spec }),
+            .Transcribe { .. } => { let _ = inbox.send(.TranscribeFailed { reason: "no speech model is loaded" }) },
+        }
+    }
+    .None
+}
+
+priv fn perform(
+    move effect: Effect,
+    capture: std.sync.Channel<CaptureControl>,
+    jobs: std.sync.Channel<Job>,
+    detect: std.sync.Channel<DetectJob>,
+)
 needs { Output, Notifier, Events }
 {
     match move effect {
-        .StartCapture => { let _ = capture.send(.Start) },
+        .StartCapture { microphone, prefer_builtin } => {
+            let _ = capture.send(.Start { microphone, prefer_builtin })
+        },
         .StopCapture => { let _ = capture.send(.Stop) },
-        .Transcribe { samples } => { let _ = jobs.send(move samples) },
+        .ResetDetector => { let _ = detect.send(.Reset) },
+        .Detect { samples } => { let _ = detect.send(.Samples { samples }) },
+        .DrainDetector => { let _ = detect.send(.Drain) },
+        .Transcribe { samples, hints } => { let _ = jobs.send(.Transcribe { samples, hints }) },
         .Deliver { text } => try { Output.deliver(text)? } catch {
             SideEffectError { message } => {
                 Events.publish(.Failed { message: message.clone() })
@@ -77,7 +139,8 @@ pub fn engine_loop(
     inbox: std.sync.Channel<Input>,
     replies: std.sync.Channel<Reply>,
     capture: std.sync.Channel<CaptureControl>,
-    jobs: std.sync.Channel<Vec<f32>>,
+    jobs: std.sync.Channel<Job>,
+    detect: std.sync.Channel<DetectJob>,
 )
 needs { Output, Notifier, Events }
 {
@@ -92,10 +155,11 @@ needs { Output, Notifier, Events }
             let _ = replies.send(r.clone())
         }
         for effect in move effects {
-            perform(move effect, capture, jobs)
+            perform(move effect, capture, jobs, detect)
         }
         if last { break }
     }
     std.sync.Channel.close(capture)
     std.sync.Channel.close(jobs)
+    std.sync.Channel.close(detect)
 }

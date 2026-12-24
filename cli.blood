@@ -31,8 +31,48 @@ pub enum Cli {
     Stop,
     /// Start or stop recording.
     Toggle,
-    /// Print idle, recording or transcribing.
+    /// The dictation key: `key down` and `key up`, read according to the dictation mode.
+    Key {
+        @cli.Command(positional: true, value_name: "EDGE", help: "down or up")
+        edge: str,
+    },
+    /// Print idle, listening, recording or transcribing.
     Status,
+    /// Change a setting.
+    Set {
+        @cli.Command(positional: true, value_name: "KEY", help: "model, language, mode, microphone, prefer-builtin, launch-at-login, bar-position, monitor or cleanup")
+        key: str,
+        @cli.Command(positional: true, value_name: "VALUE", help: "The new value")
+        value: str,
+    },
+    /// Print one setting, or all of them.
+    Get {
+        @cli.Command(positional: true, value_name: "KEY", help: "A setting's name")
+        key: Option<str>,
+    },
+    /// List, add or remove vocabulary terms.
+    Vocab {
+        @cli.Command(positional: true, value_name: "ACTION", help: "list, add or remove")
+        action: str,
+        @cli.Command(positional: true, value_name: "TERM", help: "The term, quoted if it has spaces")
+        term: Option<str>,
+    },
+    /// List the speech models.
+    Models,
+    /// Download a model.
+    Download {
+        @cli.Command(positional: true, value_name: "ID", help: "A model id from `slugtale models`")
+        id: str,
+    },
+    /// Cancel the download under way.
+    CancelDownload,
+    /// Delete a downloaded model.
+    Delete {
+        @cli.Command(positional: true, value_name: "ID", help: "A model id from `slugtale models`")
+        id: str,
+    },
+    /// Check what dictation needs: microphone, typing, clipboard, model.
+    Check,
     /// Open the settings window.
     Settings,
     /// Read the Omarchy theme again.
@@ -57,7 +97,7 @@ pub fn transcribe_samples(samples: [f32], load_ns: u64) -> u8
 needs { Transcriber, std.sys.Clock, std.sys.Stdio }
 {
     let start = std.sys.Clock.now()
-    let text = try { Transcriber.transcribe(samples)? } catch {
+    let text = try { Transcriber.transcribe(samples, "", "")? } catch {
         e => return complain(e.message()),
     }
     let spent = std.sys.Clock.now() - start
@@ -86,6 +126,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Unix, std.sys.Net }
     match command {
         .Transcribe { file, model } => {
             let path = model_path(model, spec)
+            let spec = spec_for_path(path, spec)
             // Read the audio first: a bad WAV should fail before the slow model check.
             let samples = try { read_samples(file)? } catch {
                 CommandError { message } => return complain(message),
@@ -99,6 +140,17 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Unix, std.sys.Net }
         .Stop => client(.Stop),
         .Toggle => client(.Toggle),
         .Status => client(.Status),
+        .Key { edge } => if edge == "down" { client(.KeyDown) } else if edge == "up" { client(.KeyUp) } else {
+            complain("key takes down or up")
+        },
+        .Set { key, value } => send_line("set $key $value"),
+        .Get { key } => send_line("get ${key ?? ""}"),
+        .Vocab { action, term } => send_line("vocab $action ${term ?? ""}"),
+        .Models => send_line("models"),
+        .Download { id } => send_line("download $id"),
+        .CancelDownload => send_line("cancel-download"),
+        .Delete { id } => send_line("delete $id"),
+        .Check => send_line("check"),
         .Settings => ui_client(.Settings),
         .ReloadTheme => ui_client(.ReloadTheme),
         .Daemon { .. } => complain("the daemon cannot run here"),

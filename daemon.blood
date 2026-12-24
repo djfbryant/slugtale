@@ -13,12 +13,11 @@ pub fn socket_path() -> str needs { std.sys.Env } fails { DaemonError } {
     "$dir/slugtale.sock"
 }
 
-/// One line from a connected socket: up to the newline, end of stream, or `limit` bytes.
-priv fn read_line(conn: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+/// Everything the daemon sends before it closes; some answers span lines.
+priv fn read_reply(conn: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
     let buffer = std.bytes.Bytes.new()
-    while buffer.len() < 256 {
+    while buffer.len() < 65_536 {
         if std.sys.Net.recv(conn, mut buffer)? == 0 { break }
-        if buffer.view_of()[buffer.len() - 1] == 10u8 { break }
     }
     try { buffer.to_str()? } catch { std.Malformed { .. } => "" }
 }
@@ -36,7 +35,7 @@ fails { DaemonError }
     defer std.sys.Net.close_quiet(move conn)
     let line = try {
         std.sys.Net.send(conn, std.bytes.of_str("$wire\n").view_of())?
-        read_line(conn)?
+        read_reply(conn)?
     } catch {
         std.sys.IoError { kind, .. } => fail DaemonError { message: "lost the daemon: ${kind.message()}" },
     }
@@ -44,7 +43,7 @@ fails { DaemonError }
 }
 
 /// The client subcommands: print the reply; exit 1 when there is no daemon or it refuses.
-priv fn send_line(wire: str) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net } {
+pub fn send_line(wire: str) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net } {
     let reply = try { request(socket_path()?, wire)? } catch {
         DaemonError { message } => return complain(message),
     }
@@ -92,7 +91,7 @@ fails { std.sys.IoError }
     let buffer = std.bytes.Bytes.new()
     let events: Vec<std.sys.PollEvent> = []
     let deadline = std.sys.Clock.now() + CLIENT_WAIT_NS
-    while buffer.len() < 256 {
+    while buffer.len() < 1024 {
         let now = std.sys.Clock.now()
         if now >= deadline { return .None }
         events.clear()
@@ -109,39 +108,124 @@ priv fn close_poller(mut poller: std.sys.Poller) needs { std.sys.Poll, std.sys.S
     }
 }
 
+/// The channels the control task serves with.
+pub struct Server {
+    requests: std.sync.Channel<Request>,
+    inbox: std.sync.Channel<Input>,
+    replies: std.sync.Channel<Reply>,
+    jobs: std.sync.Channel<Job>,
+    downloads: std.sync.Channel<DownloadJob>,
+    cancel: std.sync.Channel<CancelSignal>,
+    events: std.sync.Channel<UiEvent>,
+}
+
 /// Passes a UI request on, when this daemon has a UI.
-priv fn ask_ui(command: UiCommand, live: bool, events: std.sync.Channel<UiEvent>, wake: std.os.Fd) -> Reply
-needs { std.sys.Net }
-{
+priv fn ask_ui(s: Server, live: bool, wake: std.os.Fd, command: UiCommand) -> Reply needs { std.sys.Net } {
     if !live { return .Refused { reason: "the daemon has no UI" } }
-    post_ui(events, wake, match command {
+    post_ui(s.events, wake, match command {
         .Settings => .OpenSettings,
         .ReloadTheme => .ReloadTheme,
     })
     .Done { what: command.wire() }
 }
 
-/// Runs one command, from a client or the tray. Only the socket task calls this: the engine has
-/// one reply channel.
-priv fn perform_request(
-    request: Request,
-    inbox: std.sync.Channel<Input>,
-    replies: std.sync.Channel<Reply>,
-    live: bool,
-    events: std.sync.Channel<UiEvent>,
-    wake: std.os.Fd,
-) -> Reply
-needs { std.sys.Net }
+/// Does what the controller asked for.
+priv fn apply(s: Server, live: bool, wake: std.os.Fd, move effects: Vec<ControlEffect>) needs { std.sys.Net } {
+    for effect in move effects {
+        match move effect {
+            .Configure { config } => { let _ = s.inbox.send(.Configure { config }) },
+            .Load { id, path, spec } => { let _ = s.jobs.send(.Load { id, path, spec }) },
+            .StartDownload { id, spec } => { let _ = s.downloads.send(DownloadJob { id, spec }) },
+            .CancelDownload => { let _ = s.cancel.send(.Cancel) },
+            .Show { snapshot } => post_ui(s.events, wake, .Snapshot { snapshot }),
+        }
+    }
+}
+
+priv fn starts_dictation(command: Command) -> bool {
+    match command {
+        .Start | .Toggle | .KeyDown => true,
+        .Stop | .Status | .KeyUp => false,
+    }
+}
+
+priv fn perform_engine(s: Server, live: bool, wake: std.os.Fd, mut c: Controller, command: Command) -> Reply
+needs { std.sys.Net, Platform, ModelFiles, Sources, Monitors, LoginItem }
 {
-    match request {
-        .Ui { command } => ask_ui(command, live, events, wake),
+    if starts_dictation(command) {
+        let effects: Vec<ControlEffect> = []
+        c.before_dictation(mut effects)
+        apply(s, live, wake, move effects)
+    }
+    let _ = s.inbox.send(.Command { command })
+    try { s.replies.recv()? } catch {
+        std.sync.ChannelClosed {} => .Refused { reason: "shutting down" },
+    }
+}
+
+priv fn perform_control(s: Server, live: bool, wake: std.os.Fd, mut c: Controller, move command: ControlCommand) -> Reply
+needs { std.sys.Net, SettingsStore, Platform, ModelFiles, Sources, Monitors, LoginItem }
+{
+    let effects: Vec<ControlEffect> = []
+    let reply = c.handle(move command, mut effects)
+    apply(s, live, wake, move effects)
+    reply
+}
+
+/// Answers one protocol line. Only the control task calls this: the engine has one reply channel.
+priv fn perform_line(s: Server, live: bool, wake: std.os.Fd, mut c: Controller, line: str) -> Reply
+needs { std.sys.Net, SettingsStore, Platform, ModelFiles, Sources, Monitors, LoginItem }
+{
+    if parse_command(line) is .Some(command) { return perform_engine(s, live, wake, mut c, command) }
+    if parse_ui_command(line) is .Some(command) {
+        let reply = ask_ui(s, live, wake, command)
+        // A window that opens needs to know what to show.
+        if command == UiCommand.Settings && live {
+            let effects: Vec<ControlEffect> = []
+            c.refresh(mut effects)
+            apply(s, live, wake, move effects)
+        }
+        return reply
+    }
+    match parse_control(line) {
+        .Some(command) => perform_control(s, live, wake, mut c, move command),
+        .None => .Refused { reason: "unknown command" },
+    }
+}
+
+/// A request from inside the daemon: the tray, the window, the model or download task.
+priv fn perform_request(s: Server, live: bool, wake: std.os.Fd, mut c: Controller, move request: Request)
+needs { std.sys.Net, std.sys.Stdio, SettingsStore, Platform, ModelFiles, Sources, Monitors, LoginItem }
+{
+    let effects: Vec<ControlEffect> = []
+    match move request {
         .Engine { command } => {
-            let _ = inbox.send(.Command { command })
-            try { replies.recv()? } catch {
-                std.sync.ChannelClosed {} => .Refused { reason: "shutting down" },
+            let reply = perform_engine(s, live, wake, mut c, command)
+            if is_error_reply(reply.line()) { std.sys.Stdio.eprintln("slugtale: tray: ${reply.line()}") }
+        },
+        .Ui { command } => {
+            let reply = perform_line(s, live, wake, mut c, command.wire())
+            if is_error_reply(reply.line()) { std.sys.Stdio.eprintln("slugtale: tray: ${reply.line()}") }
+        },
+        .Window { line } => {
+            let reply = perform_line(s, live, wake, mut c, line)
+            if live {
+                let text: str = match reply {
+                    .Refused { reason } => reason.clone(),
+                    _ => "",
+                }
+                post_ui(s.events, wake, .Notice { text })
             }
         },
+        .ModelLoaded { id, backend, error } => c.model_loaded(id, backend, error, mut effects),
+        .DownloadEnded { id, error } => {
+            if live && error != "" && error != "cancelled" {
+                post_ui(s.events, wake, .Notice { text: "Download failed: $error" })
+            }
+            c.download_ended(id, error, mut effects)
+        },
     }
+    apply(s, live, wake, move effects)
 }
 
 /// Empties a wake pipe.
@@ -155,15 +239,8 @@ pub fn drain(wake: std.os.Fd) needs { std.sys.Net } {
 }
 
 /// Answers one client.
-priv fn serve_one(
-    move conn: std.os.Fd,
-    inbox: std.sync.Channel<Input>,
-    replies: std.sync.Channel<Reply>,
-    live: bool,
-    events: std.sync.Channel<UiEvent>,
-    wake: std.os.Fd,
-)
-needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
+priv fn serve_one(move conn: std.os.Fd, s: Server, live: bool, wake: std.os.Fd, mut c: Controller)
+needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, SettingsStore, Platform, ModelFiles, Sources, Monitors, LoginItem }
 {
     defer std.sys.Net.close_quiet(move conn)
     try {
@@ -174,33 +251,25 @@ needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
         }
         // Connected and left, as another daemon's liveness probe does.
         if (request ?? "") == "" { return }
-        let reply: Reply = match parse_command(request ?? "") {
-            .None => match parse_ui_command(request ?? "") {
-                .None => .Refused { reason: "unknown command" },
-                .Some(command) => perform_request(.Ui { command }, inbox, replies, live, events, wake),
-            },
-            .Some(command) => perform_request(.Engine { command }, inbox, replies, live, events, wake),
-        }
+        let reply = perform_line(s, live, wake, mut c, request ?? "")
         std.sys.Net.send(conn, std.bytes.of_str("${reply.line()}\n").view_of())?
     } catch {
         std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("slugtale: client: ${kind.message()}"),
     }
 }
 
-/// Accepts clients, and takes the tray's `requests` when `asked` is readable, until a byte
+/// Accepts clients, and takes the daemon's own `requests` when `asked` is readable, until a byte
 /// arrives on `stop`.
 priv fn accept_loop(
     listener: std.os.Fd,
     stop: std.os.Fd,
-    requests: std.sync.Channel<Request>,
     asked: std.os.Fd,
-    inbox: std.sync.Channel<Input>,
-    replies: std.sync.Channel<Reply>,
+    s: Server,
     live: bool,
-    events: std.sync.Channel<UiEvent>,
     wake: std.os.Fd,
+    mut c: Controller,
 )
-needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
+needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, SettingsStore, Platform, ModelFiles, Sources, Monitors, LoginItem }
 fails { std.sys.IoError }
 {
     let poller = std.sys.Poll.open()?
@@ -219,18 +288,13 @@ fails { std.sys.IoError }
         }
         for i in 0..ready.len() {
             if running && ready[i].token.raw == 1 {
-                serve_one(std.sys.Unix.accept(listener)?, inbox, replies, live, events, wake)
+                serve_one(std.sys.Unix.accept(listener)?, s, live, wake, mut c)
             }
             if running && ready[i].token.raw == 3 {
                 drain(asked)
                 loop {
-                    match requests.try_recv() {
-                        .Ok(request) => {
-                            let reply = perform_request(request, inbox, replies, live, events, wake)
-                            if is_error_reply(reply.line()) {
-                                std.sys.Stdio.eprintln("slugtale: tray: ${reply.line()}")
-                            }
-                        },
+                    match s.requests.try_recv() {
+                        .Ok(request) => perform_request(s, live, wake, mut c, move request),
                         .Err(_) => break,
                     }
                 }
@@ -239,25 +303,31 @@ fails { std.sys.IoError }
     }
 }
 
-/// The socket task: serves until the main thread writes to `control`. If it cannot go on, it
-/// writes to `control` itself, which tells the main thread to shut the daemon down.
+/// The control task: configures the engine, then serves until the main thread writes to `stop`.
+/// If it cannot go on, it writes to `stop` itself, which tells the main thread to shut the daemon
+/// down. `loaded` names the model the daemon loaded first and how that went.
 pub fn serve(
     listener: std.os.Fd,
-    control: std.os.Fd,
-    requests: std.sync.Channel<Request>,
+    stop: std.os.Fd,
     asked: std.os.Fd,
-    inbox: std.sync.Channel<Input>,
-    replies: std.sync.Channel<Reply>,
+    s: Server,
     live: bool,
-    events: std.sync.Channel<UiEvent>,
     wake: std.os.Fd,
+    move controller: Controller,
+    loaded: str,
+    backend: str,
+    error: str,
 )
-needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
+needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, SettingsStore, Platform, ModelFiles, Sources, Monitors, LoginItem }
 {
-    try { accept_loop(listener, control, requests, asked, inbox, replies, live, events, wake)? } catch {
+    let c = move controller
+    let effects: Vec<ControlEffect> = []
+    c.model_loaded(loaded, backend, error, mut effects)
+    apply(s, live, wake, move effects)
+    try { accept_loop(listener, stop, asked, s, live, wake, mut c)? } catch {
         std.sys.IoError { kind, .. } => {
             std.sys.Stdio.eprintln("slugtale: socket: ${kind.message()}")
-            try { std.sys.Net.send(control, std.bytes.of_str("!"))? } catch { std.sys.IoError { .. } => () }
+            try { std.sys.Net.send(stop, std.bytes.of_str("!"))? } catch { std.sys.IoError { .. } => () }
         },
     }
 }
@@ -271,6 +341,9 @@ priv fn tray_events(mut tray: Tray, events: std.sync.Channel<UiEvent>) needs { T
                 .Engine { event } => tray.event(event, std.sys.Clock.now()),
                 .OpenSettings => (),
                 .ReloadTheme => (),
+                .Snapshot { .. } => (),
+                .Download { .. } => (),
+                .Notice { .. } => (),
             },
             .Err(_) => break,
         }

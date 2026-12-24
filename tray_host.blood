@@ -24,11 +24,14 @@ priv const WATCHER: i32 = 3
 priv const REGISTERED: i32 = 4
 priv const REFUSED: i32 = 5
 
-/// A tray command on its way to the socket task, which owns the engine's reply channel.
-@derive(Copy, std.Eq, std.Show)
+/// Something for the control task, which owns the settings and the engine's reply channel.
 pub enum Request {
     Engine { command: Command },
     Ui { command: UiCommand },
+    /// A protocol line from the settings window.
+    Window { line: str },
+    ModelLoaded { id: str, backend: str, error: str },
+    DownloadEnded { id: str, error: str },
 }
 
 pub struct Tray {

@@ -16,11 +16,11 @@ priv layer StateEvents(sink: std.sync.Channel<str>): Events {
 
 priv fn fake_mic(capture: std.sync.Channel<CaptureControl>, inbox: std.sync.Channel<Input>) {
     let samples: Vec<f32> = Vec.filled(16000, 0.1f32)
-    provide { FileMic(samples.clone()) } { capture_loop(capture, inbox) }
+    provide { FileMic(samples.clone()), FakeSources([]) } { capture_loop(capture, inbox) }
 }
 
-priv fn fake_model(jobs: std.sync.Channel<Vec<f32>>, inbox: std.sync.Channel<Input>) {
-    provide { FakeTranscriber("  hello world") } { transcribe_loop(jobs, inbox) }
+priv fn fake_model(jobs: std.sync.Channel<Job>, inbox: std.sync.Channel<Input>) {
+    provide { FakeTranscriber("  hello world") } { let _ = transcribe_loop(jobs, inbox) }
 }
 
 priv fn fake_engine_task(
@@ -29,10 +29,11 @@ priv fn fake_engine_task(
     inbox: std.sync.Channel<Input>,
     replies: std.sync.Channel<Reply>,
     capture: std.sync.Channel<CaptureControl>,
-    jobs: std.sync.Channel<Vec<f32>>,
+    jobs: std.sync.Channel<Job>,
+    detect: std.sync.Channel<DetectJob>,
 ) {
     provide { SentOutput(typed), NoNotifier, StateEvents(states) } {
-        engine_loop(inbox, replies, capture, jobs)
+        engine_loop(inbox, replies, capture, jobs, detect)
     }
 }
 
@@ -52,19 +53,19 @@ priv fn ask(command: Command, inbox: std.sync.Channel<Input>, replies: std.sync.
 }
 
 test "start, audio, stop: the typer receives the transcript" {
-    let Channels { inbox, replies, capture, jobs } = Channels.new()
+    let Channels { inbox, replies, capture, jobs, detect } = Channels.new()
     let typed = std.sync.Channel.new<str>(0)
     let states = std.sync.Channel.new<str>(0)
     provide { std.tasks.PoolTasks } {
         scope {
             let mic = fork { fake_mic(capture, inbox) }
             let model = fork { fake_model(jobs, inbox) }
-            let engine = fork { fake_engine_task(typed, states, inbox, replies, capture, jobs) }
+            let engine = fork { fake_engine_task(typed, states, inbox, replies, capture, jobs, detect) }
             // Twice: the tasks must be ready for the next recording.
             for _round in 0..2u64 {
                 assert ask(.Start, inbox, replies) == "ok recording"
                 assert ask(.Stop, inbox, replies) == "ok transcribing"
-                assert next(typed) == "hello world (16000 samples)"
+                assert next(typed) == "Hello world (16000 samples)"
                 assert next(states) == "recording"
                 assert next(states) == "transcribing"
                 assert next(states) == "idle"
@@ -75,7 +76,61 @@ test "start, audio, stop: the typer receives the transcript" {
             std.tasks.Task.join_ok(move model)
         }
     }
-    Channels { inbox, replies, capture, jobs }.release()
+    Channels { inbox, replies, capture, jobs, detect }.release()
+    std.sync.Channel.release(move typed)
+    std.sync.Channel.release(move states)
+}
+
+priv fn silence_then_speech() -> Vec<f32> {
+    let samples: Vec<f32> = Vec.filled(8_000, 0.0f32)
+    for _ in 0..16_000 { samples.push(0.1f32) }
+    for _ in 0..24_000 { samples.push(0.0f32) }
+    samples
+}
+
+priv fn speaking_mic(capture: std.sync.Channel<CaptureControl>, inbox: std.sync.Channel<Input>) {
+    let samples = silence_then_speech()
+    provide { FileMic(samples.clone()), FakeSources([]) } { capture_loop(capture, inbox) }
+}
+
+priv fn loudness_detector(detect: std.sync.Channel<DetectJob>, inbox: std.sync.Channel<Input>)
+needs { VadNative, std.sys.Fs, std.sys.Stdio }
+{
+    // No Silero model at this path, so the voice level decides.
+    detector_task(detect, inbox, "no-such-model")
+}
+
+test "voice mode types each utterance while it keeps listening, and stops on toggle" {
+    let Channels { inbox, replies, capture, jobs, detect } = Channels.new()
+    let typed = std.sync.Channel.new<str>(0)
+    let states = std.sync.Channel.new<str>(0)
+    provide { std.tasks.PoolTasks, VadNative, std.sys.SystemFs, std.sys.SystemStdio } {
+        scope {
+            let mic = fork { speaking_mic(capture, inbox) }
+            let model = fork { fake_model(jobs, inbox) }
+            let ears = fork { loudness_detector(detect, inbox) }
+            let engine = fork { fake_engine_task(typed, states, inbox, replies, capture, jobs, detect) }
+            let _ = inbox.send(.Configure { config: EngineConfig { mode: .Voice } })
+            // Twice: listening can be turned on again.
+            for _round in 0..2u64 {
+                assert ask(.KeyDown, inbox, replies) == "ok listening"
+                assert ask(.KeyUp, inbox, replies) == "ignored: voice mode"
+                let text = next(typed)
+                assert text.starts_with("Hello world (")
+                assert next(states) == "listening"
+                assert next(states) == "recording"
+                assert next(states) == "listening"
+                assert ask(.KeyDown, inbox, replies) == "ok idle"
+                assert next(states) == "idle"
+            }
+            let _ = inbox.send(.Shutdown)
+            std.tasks.Task.join_ok(move engine)
+            std.tasks.Task.join_ok(move mic)
+            std.tasks.Task.join_ok(move ears)
+            std.tasks.Task.join_ok(move model)
+        }
+    }
+    Channels { inbox, replies, capture, jobs, detect }.release()
     std.sync.Channel.release(move typed)
     std.sync.Channel.release(move states)
 }

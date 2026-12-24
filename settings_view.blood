@@ -1,0 +1,352 @@
+/// The settings window: four tabs drawn from the UiModel. A control sends a protocol line, the
+/// same ones `slugtale set` sends; nothing here changes a setting itself.
+namespace slugtale
+
+priv fn card<Msg>(mut v: ui.View<Msg>, p: Palette) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(ink(p.surface)), pad: ui.Insets.all(12.0), radius: 12.0 })
+}
+
+/// A button; the chosen one of a group is filled with the accent.
+priv fn pick(mut v: ui.View<UiMsg>, key: str, label: str, chosen: bool, move msg: UiMsg, p: Palette) {
+    let fill: u32 = if chosen { blend(p.surface, p.accent, 70u32) } else { p.surface }
+    let style = v.style(ui.Style {
+        bg: .Some(ink(fill))
+        hover_bg: .Some(ink(blend(fill, p.accent, 30u32)))
+        border: .Some(faded(p.accent, if chosen { 1.0f32 } else { 0.45f32 }))
+        border_w: 1.0
+        color: .Some(ink(p.foreground))
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        pad: ui.Insets.xy(10.0, 4.0)
+        radius: 8.0
+    })
+    v.button_styled(key, label, style, move msg)
+}
+
+priv fn line_of(line: str) -> UiMsg { .Send { line: line.clone() } }
+
+priv fn words(mut v: ui.View<UiMsg>, key: str, text: str, rgb: u32, size: f32) {
+    v.col(key, ui.Box { w: .Hug }) { mut v =>
+        let st = text_style(mut v, rgb, size, ui.FACE_REGULAR)
+        v.text("t", text, st)
+    }
+}
+
+/// Text wrapped over as many lines as it needs, `width` characters each.
+priv fn paragraph(mut v: ui.View<UiMsg>, key: str, text: str, width: u64, rgb: u32, size: f32) {
+    v.col(key, ui.Box { gap: 2.0 }) { mut v =>
+        let lines = wrap_words(text, width)
+        for i in 0..lines.len() {
+            v.col_ix(i, ui.Box {}) { mut v =>
+                let st = text_style(mut v, rgb, size, ui.FACE_REGULAR)
+                v.text("line", lines[i], st)
+            }
+        }
+    }
+}
+
+priv fn heading(mut v: ui.View<UiMsg>, key: str, text: str, p: Palette) {
+    words(mut v, key, text, p.dim, 12.0)
+}
+
+priv fn state_label(state: State) -> str {
+    match state {
+        .Idle => "Ready",
+        .Listening => "Listening",
+        .Recording => "Recording",
+        .Transcribing => "Transcribing…",
+    }
+}
+
+pub fn backend_label(backend: str) -> str {
+    let lower: str = std.text.ascii_lower_str(backend)
+    // transcribe.cpp names the device too, as in "vulkan1".
+    if lower.starts_with("vulkan") { return "Vulkan (GPU)" }
+    match lower {
+        "cpu" => "CPU",
+        "" => "not loaded",
+        other => other.clone(),
+    }
+}
+
+priv fn mode_hint(mode: DictationMode) -> str {
+    match mode {
+        .Toggle => "Press the key to start recording, press again to stop.",
+        .Hold => "Record while the key is held.",
+        .Voice => "Press the key to start listening. Speech is typed after each pause; press again to stop.",
+    }
+}
+
+priv fn dictation_tab(m: UiModel, mut v: ui.View<UiMsg>) {
+    let p = m.palette
+    let s = m.snapshot.settings
+    let box = card(mut v, p)
+    v.col("mode", ui.Box { gap: 6.0, style: box }) { mut v =>
+        heading(mut v, "h", "Dictation mode (the key is Ctrl + `, set by Omarchy)", p)
+        v.row("choices", ui.Box { gap: 8.0 }) { mut v =>
+            pick(mut v, "hold", "Hold to talk", s.mode == DictationMode.Hold, line_of("set mode hold"), p)
+            pick(mut v, "toggle", "Press to toggle", s.mode == DictationMode.Toggle, line_of("set mode toggle"), p)
+            pick(mut v, "voice", "Voice activated", s.mode == DictationMode.Voice, line_of("set mode voice"), p)
+        }
+        paragraph(mut v, "hint", mode_hint(s.mode), 86, p.foreground, 12.0)
+        if s.mode == DictationMode.Voice && !m.snapshot.detector_installed {
+            paragraph(mut v, "vad", "Speech is found by loudness. Download Silero VAD under Models for better detection.", 86, p.dim, 11.0)
+        }
+    }
+    let box = card(mut v, p)
+    v.col("text", ui.Box { gap: 8.0, style: box }) { mut v =>
+        v.row("cleanup", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            pick(mut v, "c", if s.cleanup { "On" } else { "Off" }, s.cleanup, line_of("set cleanup ${switch_name(!s.cleanup)}"), p)
+            words(mut v, "l", "Clean up transcripts: drop um and uh, tidy capitals and spacing", p.foreground, 12.0)
+        }
+        if m.snapshot.languages.len() > 0 {
+            heading(mut v, "h", "Language", p)
+            let codes: Vec<str> = ["auto"]
+            for i in 0..m.snapshot.languages.len() {
+                codes.push(m.snapshot.languages[i].clone())
+            }
+            let at = 0u64
+            let line = 0u64
+            while at < codes.len() {
+                let end = std.num.min<u64>(codes.len(), at + 12)
+                v.row_ix(line, ui.Box { gap: 4.0 }) { mut v =>
+                    for i in at..end {
+                        v.col_ix(i, ui.Box { w: .Hug }) { mut v =>
+                            pick(mut v, "l", codes[i], s.language == codes[i], line_of("set language ${codes[i]}"), p)
+                        }
+                    }
+                }
+                at = end
+                line += 1
+            }
+        }
+    }
+    let box = card(mut v, p)
+    v.col("last", ui.Box { gap: 6.0, style: box }) { mut v =>
+        v.row("head", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            heading(mut v, "h", "Last transcript · ${state_label(m.state)}", p)
+            if m.last_transcript != "" {
+                pick(mut v, "copy", if m.copied { "Copied" } else { "Copy" }, false, .CopyTranscript, p)
+            }
+        }
+        let shown: str = if m.last_transcript == "" { "Nothing dictated yet." } else { shorten(m.last_transcript, 160) }
+        paragraph(mut v, "body", shown, 80, if m.last_transcript == "" { p.dim } else { p.foreground }, 13.0)
+    }
+}
+
+priv fn language_summary(languages: str) -> str {
+    if languages == "*" { return "99 languages" }
+    let count = 0u64
+    for _code in std.text.split_whitespace(languages) { count += 1 }
+    if count < 2 { languages.clone() } else { "$count languages" }
+}
+
+priv fn megabytes(bytes: u64) -> str { "${bytes / 1_048_576} MB" }
+
+priv fn model_row(m: UiModel, mut v: ui.View<UiMsg>, row: ModelRow, detector: bool) {
+    let p = m.palette
+    let busy = m.snapshot.downloading
+    let downloading = busy == row.id
+    let box = card(mut v, p)
+    v.row("row", ui.Box { gap: 10.0, align: .Center, style: box }) { mut v =>
+        v.col("about", ui.Box { w: .Fixed(380.0), gap: 2.0 }) { mut v =>
+            let title: str = if row.recommended { "${row.name} · recommended" } else { row.name.clone() }
+            words(mut v, "name", title, p.foreground, 13.0)
+            let detail: str = if detector {
+                "${megabytes(row.size)} · finds speech in voice mode"
+            } else {
+                let wer: str = if row.wer == "" { "" } else { " · ${row.wer}% word errors" }
+                "${megabytes(row.size)} · ${language_summary(row.languages)} · ${row.speed} realtime$wer"
+            }
+            words(mut v, "detail", detail, p.dim, 11.0)
+            if downloading {
+                let done: str = match m.progress {
+                    .Some(progress) => "Downloading ${progress.percent()}% of ${megabytes(row.size)}",
+                    .None => "Downloading…",
+                }
+                let share: u64 = match m.progress {
+                    .Some(progress) => progress.percent(),
+                    .None => 0,
+                }
+                words(mut v, "progress", done, p.foreground, 11.0)
+                v.stack("meter", ui.Box { w: .Fixed(360.0), h: .Fixed(5.0) }) { mut v =>
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 360.0, 5.0), fill: faded(p.muted, 0.5), radius: 2.5 })
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 3.6f32 * share.to_f32(), 5.0), fill: ink(p.accent), radius: 2.5 })
+                }
+            }
+            if row.active && m.snapshot.loading == row.id { words(mut v, "loading", "Loading…", p.foreground, 11.0) }
+        }
+        if downloading {
+            pick(mut v, "cancel", "Cancel", false, line_of("cancel-download"), p)
+        } else if !row.installed {
+            // One download at a time.
+            if busy == "" {
+                pick(mut v, "download", "Download", false, line_of("download ${row.id}"), p)
+            }
+        } else if row.active && m.snapshot.broken {
+            words(mut v, "broken", "Would not load", p.red, 12.0)
+            pick(mut v, "delete", "Delete", false, line_of("delete ${row.id}"), p)
+        } else if row.active {
+            words(mut v, "active", "In use", p.green, 12.0)
+        } else {
+            if !detector { pick(mut v, "use", "Use", false, line_of("set model ${row.id}"), p) }
+            pick(mut v, "delete", "Delete", false, line_of("delete ${row.id}"), p)
+            if detector { words(mut v, "ready", "Downloaded", p.green, 12.0) }
+        }
+    }
+}
+
+priv fn models_tab(m: UiModel, mut v: ui.View<UiMsg>) {
+    let p = m.palette
+    heading(mut v, "h", "Models are downloaded from Hugging Face and checked by SHA-256. Audio never leaves this computer.", p)
+    // The speech detector first: it is what voice mode asks for.
+    let spec = speech_detector()
+    let detector = ModelRow {
+        id: spec.id.clone(), name: spec.name.clone(), size: spec.spec.len, speed: "", wer: "", languages: "",
+        installed: m.snapshot.detector_installed, active: false, recommended: false,
+    }
+    v.col("detector", ui.Box {}) { mut v => model_row(m, mut v, detector, true) }
+    for i in 0..m.snapshot.models.len() {
+        v.col_ix(i, ui.Box {}) { mut v => model_row(m, mut v, m.snapshot.models[i], false) }
+    }
+}
+
+priv fn vocabulary_tab(m: UiModel, mut v: ui.View<UiMsg>) {
+    let p = m.palette
+    paragraph(mut v, "about", "Names and terms, spelled the way you want them. Transcripts are rewritten to match, and Whisper, Qwen and Granite models are also told them.", 90, p.dim, 12.0)
+    v.row("add", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        let style = v.style(ui.Style {
+            bg: .Some(ink(p.surface))
+            border: .Some(faded(p.accent, 0.6))
+            border_w: 1.0
+            color: .Some(ink(p.foreground))
+            font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+            pad: ui.Insets.xy(8.0, 6.0)
+            radius: 8.0
+        })
+        let spec = ui.FieldSpec { w: .Fixed(420.0), h: .Fixed(32.0), style }
+        v.field("term", "Add a term, such as Hyprland", m.draft, spec) { move text => UiMsg.Draft { text } }
+        v.on_key(.Enter, ui.Mods {}, .AddTerm)
+        pick(mut v, "add", "Add", false, .AddTerm, p)
+    }
+    let terms = m.snapshot.settings.vocabulary
+    if terms.len() == 0 {
+        words(mut v, "none", "No terms yet.", p.dim, 13.0)
+        return
+    }
+    for i in 0..terms.len() {
+        let box = card(mut v, p)
+        v.row_ix(i, ui.Box { gap: 10.0, align: .Center, style: box }) { mut v =>
+            v.col("term", ui.Box { w: .Fixed(460.0) }) { mut v => words(mut v, "t", terms[i], p.foreground, 13.0) }
+            pick(mut v, "remove", "Remove", false, line_of("vocab remove ${terms[i]}"), p)
+        }
+    }
+}
+
+priv fn system_tab(m: UiModel, mut v: ui.View<UiMsg>) {
+    let p = m.palette
+    let s = m.snapshot.settings
+    let box = card(mut v, p)
+    v.col("checks", ui.Box { gap: 6.0, style: box }) { mut v =>
+        v.row("head", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            heading(mut v, "h", "Ready to dictate?", p)
+            pick(mut v, "again", "Check again", false, line_of("check"), p)
+        }
+        for i in 0..m.snapshot.checks.len() {
+            let item = m.snapshot.checks[i]
+            let mark: str = if item.ok { "OK" } else if item.required { "Missing" } else { "Warning" }
+            let colour = if item.ok { p.green } else { p.red }
+            v.row_ix(i, ui.Box { gap: 8.0 }) { mut v =>
+                v.col("mark", ui.Box { w: .Fixed(56.0) }) { mut v => words(mut v, "t", mark, colour, 12.0) }
+                v.col("what", ui.Box { gap: 2.0 }) { mut v =>
+                    words(mut v, "name", "${item.name}: ${shorten(item.detail, 62)}", p.foreground, 12.0)
+                    if item.hint != "" { paragraph(mut v, "hint", item.hint, 80, p.dim, 11.0) }
+                }
+            }
+        }
+        words(mut v, "backend", "Compute backend: ${backend_label(m.snapshot.backend)}", p.dim, 11.0)
+    }
+    let box = card(mut v, p)
+    v.col("mic", ui.Box { gap: 6.0, style: box }) { mut v =>
+        heading(mut v, "h", "Microphone", p)
+        v.row("auto", ui.Box { gap: 8.0 }) { mut v =>
+            pick(mut v, "auto", "Automatic", s.microphone == "", line_of("set microphone auto"), p)
+            pick(mut v, "builtin", "Prefer built-in over Bluetooth: ${switch_name(s.prefer_builtin)}", s.prefer_builtin,
+                line_of("set prefer-builtin ${switch_name(!s.prefer_builtin)}"), p)
+        }
+        for i in 0..m.snapshot.sources.len() {
+            let source = m.snapshot.sources[i]
+            v.row_ix(i, ui.Box {}) { mut v =>
+                let label: str = if source.is_default { "${shorten(source.description, 60)} (default)" } else { shorten(source.description, 70) }
+                pick(mut v, "s", label, s.microphone == source.name, line_of("set microphone ${source.name}"), p)
+            }
+        }
+    }
+    let box = card(mut v, p)
+    v.col("bar", ui.Box { gap: 6.0, style: box }) { mut v =>
+        heading(mut v, "h", "Dictation bar", p)
+        v.row("position", ui.Box { gap: 8.0 }) { mut v =>
+            pick(mut v, "left", "Bottom left", s.bar_position == BarPosition.BottomLeft, line_of("set bar-position bottom-left"), p)
+            pick(mut v, "center", "Bottom centre", s.bar_position == BarPosition.BottomCenter, line_of("set bar-position bottom-center"), p)
+            pick(mut v, "right", "Bottom right", s.bar_position == BarPosition.BottomRight, line_of("set bar-position bottom-right"), p)
+        }
+        v.row("monitor", ui.Box { gap: 8.0 }) { mut v =>
+            pick(mut v, "auto", "Active monitor", s.monitor == "", line_of("set monitor auto"), p)
+            for i in 0..m.snapshot.monitors.len() {
+                let name = m.snapshot.monitors[i]
+                v.col_ix(i, ui.Box { w: .Hug }) { mut v =>
+                    pick(mut v, "m", name, s.monitor == name, line_of("set monitor $name"), p)
+                }
+            }
+        }
+    }
+    let box = card(mut v, p)
+    v.row("login", ui.Box { gap: 8.0, align: .Center, style: box }) { mut v =>
+        pick(mut v, "l", if m.snapshot.login { "On" } else { "Off" }, m.snapshot.login,
+            line_of("set launch-at-login ${switch_name(!m.snapshot.login)}"), p)
+        words(mut v, "t", "Launch at login (the slugtale.service user unit)", p.foreground, 12.0)
+    }
+}
+
+/// The first failed requirement, shown on every tab.
+priv fn banner(m: UiModel) -> str {
+    if m.notice != "" { return m.notice.clone() }
+    blocked_message(m.snapshot.checks)
+}
+
+pub fn draw_settings(m: UiModel, mut v: ui.View<UiMsg>) {
+    let p = m.palette
+    let page = v.style(ui.Style { bg: .Some(ink(p.background)), pad: ui.Insets.all(16.0) })
+    v.col("settings", ui.Box { h: .Fill, gap: 10.0, style: page }) { mut v =>
+        v.row("header", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            v.image("logo", ui.Size { w: 36.0, h: 36.0 }, m.logo)
+            v.col("title", ui.Box { w: .Hug, gap: 1.0 }) { mut v =>
+                let big = text_style(mut v, p.foreground, 18.0, ui.FACE_BOLD)
+                v.text("name", "Slugtale", big)
+                words(mut v, "tag", "Local dictation · ${state_label(m.state)}", p.dim, 11.0)
+            }
+        }
+        v.row("tabs", ui.Box { gap: 8.0 }) { mut v =>
+            pick(mut v, "dictation", "Dictation", m.tab == Tab.Dictation, .ShowTab { tab: .Dictation }, p)
+            pick(mut v, "models", "Models", m.tab == Tab.Models, .ShowTab { tab: .Models }, p)
+            pick(mut v, "vocabulary", "Vocabulary", m.tab == Tab.Vocabulary, .ShowTab { tab: .Vocabulary }, p)
+            pick(mut v, "system", "System", m.tab == Tab.System, .ShowTab { tab: .System }, p)
+        }
+        let message = banner(m)
+        if message != "" { paragraph(mut v, "banner", message, 90, p.red, 12.0) }
+        // Each tab scrolls on its own.
+        let key: str = match m.tab {
+            .Dictation => "page-dictation",
+            .Models => "page-models",
+            .Vocabulary => "page-vocabulary",
+            .System => "page-system",
+        }
+        v.scroll(key, ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+            match m.tab {
+                .Dictation => dictation_tab(m, mut v),
+                .Models => models_tab(m, mut v),
+                .Vocabulary => vocabulary_tab(m, mut v),
+                .System => system_tab(m, mut v),
+            }
+        }
+    }
+}

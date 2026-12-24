@@ -1,0 +1,422 @@
+/// The owner of the settings: answers requests about settings, models and readiness, and says what
+/// the other tasks must then do. Everything it touches is behind a service.
+namespace slugtale
+
+pub service SettingsStore {
+    /// The settings file's text; empty when there is none.
+    fn load() -> str;
+    fn save(text: str) fails { SideEffectError };
+}
+
+/// The folder of `path`, or "." for a bare name.
+priv fn parent_dir(path: str) -> str {
+    let bytes = std.bytes.of_str(path)
+    let cut = 0u64
+    for i in 0..bytes.len() {
+        if bytes[i] == 47u8 { cut = i }
+    }
+    if cut == 0 { "." } else { std.text.from_utf8_lossy(bytes[0..cut]) }
+}
+
+pub layer FileSettings(path: str): SettingsStore needs { std.sys.Fs } {
+    fn load() -> str {
+        try { std.sys.Fs.read_text(path)? } catch {
+            std.sys.IoError { .. } => "",
+            std.Malformed { .. } => "",
+        }
+    }
+
+    fn save(text: str) fails { SideEffectError } {
+        try {
+            std.sys.Fs.make_dir_all(parent_dir(path))?
+            std.sys.Fs.write(path, std.bytes.of_str(text))?
+        } catch {
+            std.sys.IoError { kind, .. } => fail SideEffectError { message: "cannot save $path: ${kind.message()}" },
+        }
+    }
+}
+
+/// Holds `text` and reports each save on `saved`.
+pub layer FakeSettings(text: str, saved: std.sync.Channel<str>): SettingsStore {
+    fn load() -> str { text.clone() }
+    fn save(contents: str) fails { SideEffectError } { let _ = saved.send(contents.clone()) }
+}
+
+/// The downloaded model files.
+pub service ModelFiles {
+    fn installed(spec: ModelSpec) -> bool;
+    fn remove(spec: ModelSpec) fails { SideEffectError };
+}
+
+pub layer DiskModels(dir: str): ModelFiles needs { std.sys.Fs } {
+    fn installed(spec: ModelSpec) -> bool {
+        // The size only: the SHA-256 was checked on arrival and is checked again at load.
+        try { std.sys.Fs.stat("$dir/${spec.stored_name()}")?.len == spec.len } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+
+    fn remove(spec: ModelSpec) fails { SideEffectError } {
+        try { std.sys.Fs.remove("$dir/${spec.stored_name()}")? } catch {
+            std.sys.IoError { kind, .. } => fail SideEffectError { message: "cannot delete: ${kind.message()}" },
+        }
+    }
+}
+
+/// The files named in `names` are there.
+pub layer FakeModels(names: Vec<str>): ModelFiles {
+    fn installed(spec: ModelSpec) -> bool {
+        for name in names {
+            if name == spec.stored_name() { return true }
+        }
+        false
+    }
+    fn remove(spec: ModelSpec) fails { SideEffectError } { () }
+}
+
+/// What the control task asks of the others.
+pub enum ControlEffect {
+    Configure { config: EngineConfig },
+    Load { id: str, path: str, spec: ModelSpec },
+    StartDownload { id: str, spec: ModelSpec },
+    CancelDownload,
+    /// The settings window should be drawn afresh.
+    Show { snapshot: Snapshot },
+}
+
+/// One model as the settings window lists it.
+pub struct ModelRow {
+    id: str,
+    name: str,
+    size: u64,
+    speed: str,
+    wer: str,
+    languages: str,
+    installed: bool,
+    active: bool,
+    recommended: bool,
+}
+
+/// Everything the settings window shows that the control task knows.
+pub struct Snapshot {
+    settings: Settings = Settings {},
+    models: Vec<ModelRow> = [],
+    detector_installed: bool = false,
+    checks: Vec<Check> = [],
+    sources: Vec<MicSource> = [],
+    monitors: Vec<str> = [],
+    login: bool = false,
+    backend: str = "",
+    /// The id being loaded, else empty.
+    loading: str = "",
+    /// The selected model would not load.
+    broken: bool = false,
+    /// The id being downloaded, else empty.
+    downloading: str = "",
+    /// The codes the language setting offers; empty when the model has no choice.
+    languages: Vec<str> = [],
+}
+
+pub struct Controller {
+    settings: Settings,
+    models_dir: str,
+    /// False under --dry-run: typing is then not needed.
+    typing: bool,
+    /// Draw snapshots for a settings window.
+    ui: bool,
+    /// False with --audio-file: no microphone is then needed.
+    microphone: bool = true,
+    loaded: str = "",
+    loading: str = "",
+    load_error: str = "",
+    backend: str = "",
+    downloading: str = "",
+    checks: Vec<Check> = [],
+}
+
+/// The controller with the saved settings.
+pub fn Controller.open(dir: str, typing: bool, ui: bool) -> Controller needs { SettingsStore } {
+    let settings = parse_settings(SettingsStore.load())
+    // A model that has left the catalog.
+    if find_model(settings.model) is .None { settings.model = DEFAULT_MODEL }
+    Controller { settings, models_dir: dir.clone(), typing, ui }
+}
+
+priv fn Controller.entry(c: Controller) -> ModelEntry {
+    match find_model(c.settings.model) {
+        .Some(entry) => entry,
+        .None => speech_detector(),
+    }
+}
+
+/// The request to load the selected model.
+pub fn Controller.load_request(c: Controller) -> LoadRequest {
+    let entry = c.entry()
+    LoadRequest { id: entry.id.clone(), path: "${c.models_dir}/${entry.spec.stored_name()}", spec: entry.spec.duplicate() }
+}
+
+pub fn Controller.config(c: Controller) -> EngineConfig {
+    let entry = c.entry()
+    let hint = ""
+    for code in entry.language_choices() {
+        if code == c.settings.language { hint = code.clone() }
+    }
+    EngineConfig {
+        mode: c.settings.mode,
+        cleanup: c.settings.cleanup,
+        english: entry.english_only() || hint == "en",
+        vocabulary: copy_terms(c.settings.vocabulary),
+        language: hint,
+        microphone: c.settings.microphone.clone(),
+        prefer_builtin: c.settings.prefer_builtin,
+        blocked: blocked_message(c.checks),
+    }
+}
+
+priv fn Controller.run_checks(mut c: Controller) needs { Platform } {
+    let checks = Platform.checks(c.typing)
+    if !c.microphone {
+        for i in 0..checks.len() {
+            if checks[i].id == "microphone" { checks[i].required = false }
+        }
+    }
+    let name: str = c.entry().name.clone()
+    // While a model loads, recordings wait for it, so it is not a problem yet.
+    let problem: str = if c.loading != "" { "" } else { c.load_error.clone() }
+    checks.push(model_check(name, problem))
+    c.checks = move checks
+}
+
+pub fn Controller.snapshot(c: Controller) -> Snapshot
+needs { ModelFiles, Sources, Monitors, LoginItem }
+{
+    let rows: Vec<ModelRow> = []
+    for item in catalog() {
+        rows.push(ModelRow {
+            id: item.id.clone(), name: item.name.clone(), size: item.spec.len, speed: item.speed.clone(),
+            wer: item.wer.clone(), languages: item.languages.clone(), installed: ModelFiles.installed(item.spec),
+            active: item.id == c.settings.model, recommended: item.recommended(),
+        })
+    }
+    Snapshot {
+        settings: c.settings.duplicate(),
+        models: move rows,
+        detector_installed: ModelFiles.installed(speech_detector().spec),
+        checks: copy_checks(c.checks),
+        sources: Sources.list(),
+        monitors: Monitors.list(),
+        login: LoginItem.enabled(),
+        backend: c.backend.clone(),
+        loading: c.loading.clone(),
+        broken: c.load_error != "",
+        downloading: c.downloading.clone(),
+        languages: c.entry().language_choices(),
+    }
+}
+
+/// Checks readiness again and tells the engine and the window where things stand.
+pub fn Controller.refresh(mut c: Controller, mut effects: Vec<ControlEffect>)
+needs { Platform, ModelFiles, Sources, Monitors, LoginItem }
+{
+    c.run_checks()
+    effects.push(.Configure { config: c.config() })
+    if c.ui { effects.push(.Show { snapshot: c.snapshot() }) }
+}
+
+/// Before a command that may start dictation: what was missing may have been fixed since.
+pub fn Controller.before_dictation(mut c: Controller, mut effects: Vec<ControlEffect>)
+needs { Platform, ModelFiles, Sources, Monitors, LoginItem }
+{
+    if blocked_message(c.checks) != "" { c.refresh(mut effects) }
+}
+
+pub fn Controller.model_loaded(mut c: Controller, id: str, backend: str, error: str, mut effects: Vec<ControlEffect>)
+needs { Platform, ModelFiles, Sources, Monitors, LoginItem }
+{
+    // An answer for a model that has since been replaced says nothing.
+    if c.loading != "" && c.loading != id { return }
+    c.loading = ""
+    c.load_error = error.clone()
+    c.loaded = if error == "" { id.clone() } else { "" }
+    if error == "" { c.backend = backend.clone() }
+    c.refresh(mut effects)
+}
+
+priv fn Controller.load(mut c: Controller, mut effects: Vec<ControlEffect>) {
+    let request = c.load_request()
+    c.loading = request.id.clone()
+    c.load_error = ""
+    effects.push(.Load { id: request.id.clone(), path: request.path.clone(), spec: request.spec.duplicate() })
+}
+
+pub fn Controller.download_ended(mut c: Controller, id: str, error: str, mut effects: Vec<ControlEffect>)
+needs { SettingsStore, Platform, ModelFiles, Sources, Monitors, LoginItem }
+{
+    c.downloading = ""
+    if error == "" && id != speech_detector().id {
+        // With nothing usable selected, the new model is the one to use.
+        if id != c.settings.model && !ModelFiles.installed(c.entry().spec) {
+            c.settings.model = id.clone()
+            try { SettingsStore.save(c.settings.serialize())? } catch { SideEffectError { .. } => () }
+        }
+        if id == c.settings.model && c.loaded != id { c.load(mut effects) }
+    }
+    c.refresh(mut effects)
+}
+
+priv fn refusal(message: str) -> Reply { .Refused { reason: message.clone() } }
+
+priv fn Controller.save(c: Controller) -> Option<str> needs { SettingsStore } {
+    try { SettingsStore.save(c.settings.serialize())?; .None } catch {
+        SideEffectError { message } => .Some(message),
+    }
+}
+
+priv fn Controller.change(mut c: Controller, key: str, value: str, mut effects: Vec<ControlEffect>) -> Reply
+needs { SettingsStore, Platform, ModelFiles, Sources, Monitors, LoginItem }
+{
+    if key == "launch-at-login" {
+        return match parse_switch(value) {
+            .None => refusal("launch-at-login takes on or off"),
+            .Some(on) => {
+                let failed: str = try { LoginItem.set(on)?; "" } catch { SideEffectError { message } => message.clone() }
+                c.refresh(mut effects)
+                if failed == "" { .Done { what: "set" } } else { refusal(failed) }
+            },
+        }
+    }
+    if key == "model" {
+        match find_model(value) {
+            .None => return refusal("no such model: $value"),
+            .Some(entry) => {
+                if value == speech_detector().id { return refusal("that is the speech detector, not a speech model") }
+                if !ModelFiles.installed(entry.spec) { return refusal("download it first: slugtale download $value") }
+            },
+        }
+    }
+    if key == "language" && value != "auto" && value != "" {
+        let offered = false
+        for code in c.entry().language_choices() {
+            if code == value { offered = true }
+        }
+        if !offered { return refusal("the selected model does not offer the language $value") }
+    }
+    let changed = c.settings.duplicate()
+    let problem: str = try { changed.set(key, value)?; "" } catch { SettingsError { message } => message.clone() }
+    if problem != "" { return refusal(problem) }
+    c.settings = move changed
+    if key == "model" {
+        let kept = false
+        for code in c.entry().language_choices() {
+            if code == c.settings.language { kept = true }
+        }
+        if !kept { c.settings.language = "auto" }
+    }
+    let save_error = c.save()
+    if key == "model" && c.loaded != value { c.load(mut effects) }
+    c.refresh(mut effects)
+    match save_error {
+        .Some(message) => refusal(message),
+        .None => .Done { what: "set" },
+    }
+}
+
+priv fn Controller.vocabulary(mut c: Controller, term: str, add: bool, mut effects: Vec<ControlEffect>) -> Reply
+needs { SettingsStore, Platform, ModelFiles, Sources, Monitors, LoginItem }
+{
+    let changed = c.settings.duplicate()
+    let problem: str = try {
+        if add { changed.add_term(term)? } else { changed.remove_term(term)? }
+        ""
+    } catch {
+        SettingsError { message } => message.clone(),
+    }
+    if problem != "" { return refusal(problem) }
+    c.settings = move changed
+    let save_error = c.save()
+    c.refresh(mut effects)
+    match save_error {
+        .Some(message) => refusal(message),
+        .None => .Done { what: if add { "added" } else { "removed" } },
+    }
+}
+
+priv fn Controller.model_lines(c: Controller) -> str needs { ModelFiles } {
+    let entries = catalog()
+    entries.push(speech_detector())
+    let out = ""
+    for i in 0..entries.len() {
+        let item = entries[i].duplicate()
+        let state: str = if item.id == c.downloading { "downloading" }
+            else if item.id == c.settings.model { "selected" }
+            else if ModelFiles.installed(item.spec) { "installed" }
+            else { "-" }
+        let comma: str = if i == 0 { "" } else { "\n" }
+        out = "$out$comma${item.id}  $state  ${item.spec.len / 1_048_576} MB  ${item.name}"
+    }
+    out
+}
+
+priv fn Controller.get(c: Controller, key: str) -> Reply needs { LoginItem } {
+    if key == "launch-at-login" { return .Text { text: switch_name(LoginItem.enabled()) } }
+    if key == "" {
+        let out = ""
+        for name in ["model", "language", "mode", "microphone", "prefer-builtin", "bar-position", "monitor", "cleanup"] {
+            out = "$out$name = ${c.settings.value(name) ?? ""}\n"
+        }
+        return .Text { text: "${out}launch-at-login = ${switch_name(LoginItem.enabled())}" }
+    }
+    match c.settings.value(key) {
+        .Some(value) => .Text { text: value },
+        .None => refusal("unknown setting: $key"),
+    }
+}
+
+/// Carries out one request.
+pub fn Controller.handle(mut c: Controller, move command: ControlCommand, mut effects: Vec<ControlEffect>) -> Reply
+needs { SettingsStore, Platform, ModelFiles, Sources, Monitors, LoginItem }
+{
+    match move command {
+        .Set { key, value } => c.change(key, value, mut effects),
+        .Get { key } => c.get(key),
+        .VocabAdd { term } => c.vocabulary(term, true, mut effects),
+        .VocabRemove { term } => c.vocabulary(term, false, mut effects),
+        .VocabList => .Text {
+            text: if c.settings.vocabulary.len() == 0 { "(empty)" } else { std.text.join(copy_terms(c.settings.vocabulary), "\n") },
+        },
+        .Models => .Text { text: c.model_lines() },
+        .Download { id } => match find_model(id) {
+            .None => refusal("no such model: $id"),
+            .Some(entry) => {
+                if c.downloading != "" { return refusal("already downloading ${c.downloading}") }
+                if ModelFiles.installed(entry.spec) { return .Ignored { reason: "already downloaded" } }
+                c.downloading = id.clone()
+                effects.push(.StartDownload { id: id.clone(), spec: entry.spec.duplicate() })
+                if c.ui { effects.push(.Show { snapshot: c.snapshot() }) }
+                .Done { what: "downloading $id" }
+            },
+        },
+        .CancelDownload => {
+            if c.downloading == "" { return .Ignored { reason: "nothing is downloading" } }
+            effects.push(.CancelDownload)
+            .Done { what: "cancelling" }
+        },
+        .Delete { id } => match find_model(id) {
+            .None => refusal("no such model: $id"),
+            .Some(entry) => {
+                // A selected model that would not load may be deleted, to be fetched again.
+                let in_use = c.loaded == id || c.loading == id
+                if id == c.settings.model && in_use { return refusal("switch to another model before deleting this one") }
+                if id == c.downloading { return refusal("it is still downloading") }
+                if !ModelFiles.installed(entry.spec) { return .Ignored { reason: "not downloaded" } }
+                let failed: str = try { ModelFiles.remove(entry.spec)?; "" } catch { SideEffectError { message } => message.clone() }
+                c.refresh(mut effects)
+                if failed == "" { .Done { what: "deleted $id" } } else { refusal(failed) }
+            },
+        },
+        .Check => {
+            c.refresh(mut effects)
+            .Text { text: check_lines(c.checks) }
+        },
+    }
+}

@@ -77,11 +77,13 @@ priv fn item(id: i32, label: str, enabled: bool) -> MenuItem {
 pub fn TrayModel.view(t: TrayModel) -> TrayView {
     let icon: str = match t.state {
         .Idle => "slugtale",
+        .Listening => "slugtale-listening",
         .Recording => "slugtale-recording",
         .Transcribing => "slugtale-transcribing",
     }
     let line: str = match t.state {
         .Idle => "Idle",
+        .Listening => "Listening",
         .Recording => "Recording",
         .Transcribing => "Transcribing",
     }
@@ -91,6 +93,7 @@ pub fn TrayModel.view(t: TrayModel) -> TrayView {
     }
     let dictate: MenuItem = match t.state {
         .Idle => item(MENU_DICTATE, "Start dictation", true),
+        .Listening => item(MENU_DICTATE, "Stop listening", true),
         .Recording => item(MENU_DICTATE, "Stop dictation", true),
         // The engine would ignore a start now.
         .Transcribing => item(MENU_DICTATE, "Start dictation", false),
@@ -110,7 +113,7 @@ pub fn TrayModel.click(t: TrayModel, id: i32) -> Option<TrayAction> {
     if id == MENU_DICTATE {
         return match t.state {
             .Idle => .Some(.StartDictation),
-            .Recording => .Some(.StopDictation),
+            .Listening | .Recording => .Some(.StopDictation),
             .Transcribing => .None,
         }
     }

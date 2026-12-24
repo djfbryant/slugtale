@@ -1,0 +1,255 @@
+/// The user's settings: what the settings file holds and how one changes. Pure; settings are kept
+/// as flat `key = value` TOML.
+namespace slugtale
+
+/// What the dictation key does.
+@derive(std.Eq, std.Show, Copy)
+pub enum DictationMode {
+    /// One press starts a recording, the next stops it.
+    Toggle,
+    /// Record while the key is held.
+    Hold,
+    /// A press starts listening; speech starts a recording and a pause ends it.
+    Voice,
+}
+
+pub fn DictationMode.name(m: DictationMode) -> str {
+    match m {
+        .Toggle => "toggle",
+        .Hold => "hold",
+        .Voice => "voice",
+    }
+}
+
+pub fn parse_mode(text: str) -> Option<DictationMode> {
+    if text == "toggle" { return .Some(.Toggle) }
+    if text == "hold" { return .Some(.Hold) }
+    if text == "voice" { return .Some(.Voice) }
+    .None
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum BarPosition {
+    BottomCenter,
+    BottomLeft,
+    BottomRight,
+}
+
+pub fn BarPosition.name(p: BarPosition) -> str {
+    match p {
+        .BottomCenter => "bottom-center",
+        .BottomLeft => "bottom-left",
+        .BottomRight => "bottom-right",
+    }
+}
+
+pub fn parse_position(text: str) -> Option<BarPosition> {
+    if text == "bottom-center" { return .Some(.BottomCenter) }
+    if text == "bottom-left" { return .Some(.BottomLeft) }
+    if text == "bottom-right" { return .Some(.BottomRight) }
+    .None
+}
+
+pub const DEFAULT_MODEL: str = "parakeet-v2"
+/// The most terms the vocabulary holds, and the longest one, in characters.
+pub const MAX_TERMS: u64 = 200
+pub const MAX_TERM_CHARS: u64 = 60
+
+pub struct Settings {
+    /// A catalog id.
+    model: str = "parakeet-v2",
+    /// A language code, or "auto".
+    language: str = "auto",
+    mode: DictationMode = DictationMode.Hold,
+    /// A PipeWire source name; empty picks one.
+    microphone: str = "",
+    /// When picking, take the built-in microphone over a Bluetooth one.
+    prefer_builtin: bool = true,
+    bar_position: BarPosition = BarPosition.BottomCenter,
+    /// An output name such as "DP-1"; empty lets the compositor choose.
+    monitor: str = "",
+    cleanup: bool = true,
+    vocabulary: Vec<str> = [],
+}
+
+pub fn copy_terms(terms: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..terms.len() {
+        out.push(terms[i].clone())
+    }
+    out
+}
+
+pub fn Settings.duplicate(s: Settings) -> Settings {
+    Settings {
+        model: s.model.clone(),
+        language: s.language.clone(),
+        mode: s.mode,
+        microphone: s.microphone.clone(),
+        prefer_builtin: s.prefer_builtin,
+        bar_position: s.bar_position,
+        monitor: s.monitor.clone(),
+        cleanup: s.cleanup,
+        vocabulary: copy_terms(s.vocabulary),
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct SettingsError { message: str }
+
+pub fn parse_switch(value: str) -> Option<bool> {
+    if value == "on" || value == "true" { return .Some(true) }
+    if value == "off" || value == "false" { return .Some(false) }
+    .None
+}
+
+pub fn switch_name(on: bool) -> str {
+    if on { "on" } else { "off" }
+}
+
+priv fn need_switch(key: str, value: str) -> bool fails { SettingsError } {
+    match parse_switch(value) {
+        .Some(on) => on,
+        .None => fail SettingsError { message: "$key takes on or off" },
+    }
+}
+
+/// Changes one setting by its protocol name. The model and language are checked against the
+/// catalog by the caller.
+pub fn Settings.set(mut s: Settings, key: str, value: str) fails { SettingsError } {
+    if key == "model" {
+        s.model = value.clone()
+    } else if key == "language" {
+        s.language = if value == "" { "auto" } else { value.clone() }
+    } else if key == "mode" {
+        match parse_mode(value) {
+            .Some(mode) => s.mode = mode,
+            .None => fail SettingsError { message: "mode takes toggle, hold or voice" },
+        }
+    } else if key == "microphone" {
+        s.microphone = if value == "auto" { "" } else { value.clone() }
+    } else if key == "prefer-builtin" {
+        s.prefer_builtin = need_switch(key, value)?
+    } else if key == "bar-position" {
+        match parse_position(value) {
+            .Some(position) => s.bar_position = position,
+            .None => fail SettingsError { message: "bar-position takes bottom-center, bottom-left or bottom-right" },
+        }
+    } else if key == "monitor" {
+        s.monitor = if value == "auto" { "" } else { value.clone() }
+    } else if key == "cleanup" {
+        s.cleanup = need_switch(key, value)?
+    } else {
+        fail SettingsError { message: "unknown setting: $key" }
+    }
+}
+
+/// The value of one setting, as `set` takes it.
+pub fn Settings.value(s: Settings, key: str) -> Option<str> {
+    if key == "model" { return .Some(s.model.clone()) }
+    if key == "language" { return .Some(s.language.clone()) }
+    if key == "mode" { return .Some(s.mode.name()) }
+    if key == "microphone" { return .Some(if s.microphone == "" { "auto" } else { s.microphone.clone() }) }
+    if key == "prefer-builtin" { return .Some(switch_name(s.prefer_builtin)) }
+    if key == "bar-position" { return .Some(s.bar_position.name()) }
+    if key == "monitor" { return .Some(if s.monitor == "" { "auto" } else { s.monitor.clone() }) }
+    if key == "cleanup" { return .Some(switch_name(s.cleanup)) }
+    .None
+}
+
+/// Adds a term. A term differing only in case replaces the old spelling.
+pub fn Settings.add_term(mut s: Settings, term: str) fails { SettingsError } {
+    let words: Vec<str> = []
+    for word in std.text.split_whitespace(term) {
+        words.push(word.clone())
+    }
+    let clean: str = std.text.join(words, " ")
+    if clean == "" { fail SettingsError { message: "the term is empty" } }
+    if std.text.char_count(clean) > MAX_TERM_CHARS { fail SettingsError { message: "the term is too long" } }
+    let lower: str = std.text.ascii_lower_str(clean)
+    for i in 0..s.vocabulary.len() {
+        if std.text.ascii_lower_str(s.vocabulary[i]) == lower {
+            s.vocabulary[i] = clean.clone()
+            return
+        }
+    }
+    if s.vocabulary.len() >= MAX_TERMS { fail SettingsError { message: "the vocabulary is full" } }
+    s.vocabulary.push(clean)
+}
+
+pub fn Settings.remove_term(mut s: Settings, term: str) fails { SettingsError } {
+    let kept: Vec<str> = []
+    for i in 0..s.vocabulary.len() {
+        if s.vocabulary[i] != term { kept.push(s.vocabulary[i].clone()) }
+    }
+    if kept.len() == s.vocabulary.len() { fail SettingsError { message: "not in the vocabulary: $term" } }
+    s.vocabulary = move kept
+}
+
+priv fn quoted(value: str) -> str {
+    std.json.encode(value.clone())
+}
+
+pub fn Settings.serialize(s: Settings) -> str {
+    let terms = ""
+    for i in 0..s.vocabulary.len() {
+        let comma: str = if i == 0 { "" } else { ", " }
+        terms = "$terms$comma${quoted(s.vocabulary[i])}"
+    }
+    let lines: Vec<str> = [
+        "# Slugtale settings. The daemon writes this file; change it with `slugtale set` or the settings window.",
+        "model = ${quoted(s.model)}",
+        "language = ${quoted(s.language)}",
+        "mode = ${quoted(s.mode.name())}",
+        "microphone = ${quoted(s.microphone)}",
+        "prefer_builtin_microphone = ${s.prefer_builtin}",
+        "bar_position = ${quoted(s.bar_position.name())}",
+        "monitor = ${quoted(s.monitor)}",
+        "cleanup = ${s.cleanup}",
+        "vocabulary = [$terms]",
+        "",
+    ]
+    std.text.join(lines, "\n")
+}
+
+priv fn text_value(raw: str) -> Option<str> {
+    try { .Some(std.json.decode<str>(raw)?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn read_line_into(mut s: Settings, key: str, raw: str) {
+    if key == "vocabulary" {
+        try {
+            let terms = std.json.decode<Vec<str>>(raw)?
+            for i in 0..terms.len() {
+                try { s.add_term(terms[i])? } catch { SettingsError { .. } => () }
+            }
+        } catch {
+            std.json.Bad { .. } => (),
+        }
+        return
+    }
+    let name: str = if key == "prefer_builtin_microphone" { "prefer-builtin" }
+        else if key == "bar_position" { "bar-position" }
+        else { key.clone() }
+    let value: str = text_value(raw) ?? raw.clone()
+    try { s.set(name, value)? } catch { SettingsError { .. } => () }
+}
+
+/// Reads a settings file. A line that is missing, unknown or malformed keeps the default.
+pub fn parse_settings(text: str) -> Settings {
+    let s = Settings {}
+    let lines = std.text.lines(text)
+    for i in 0..lines.len() {
+        let line: str = lines[i].trim()
+        if line.starts_with("#") || line == "" { continue }
+        try {
+            let pair = std.text.split_once(line, "=")?
+            let k: str = pair.before.trim()
+            let v: str = pair.after.trim()
+            read_line_into(mut s, k, v)
+        } catch {
+            std.NotFound {} => (),
+        }
+    }
+    s
+}

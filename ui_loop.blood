@@ -2,7 +2,7 @@
 namespace slugtale
 
 priv fn take_events(mut m: UiModel, events: std.sync.Channel<UiEvent>, theme: str, now: u64)
-needs { std.sys.Fs, TrayBus }
+needs { std.sys.Fs, TrayBus, BarPlacement }
 {
     loop {
         match events.try_recv() {
@@ -13,6 +13,13 @@ needs { std.sys.Fs, TrayBus }
                 },
                 .OpenSettings => m.open_settings(),
                 .ReloadTheme => m.palette = load_theme(theme),
+                .Snapshot { snapshot } => if m.show(move snapshot) {
+                    // Placement is fixed when a layer surface is made, so the bar is replaced.
+                    place_bar(m)
+                    m.bar_generation += 1
+                },
+                .Download { progress } => m.progress = move progress,
+                .Notice { text } => m.notice = text.clone(),
             },
             .Err(_) => break,
         }
@@ -43,7 +50,7 @@ needs { TrayBus }
 /// Opens the bar (hidden until there is something to show). False when the desktop or GPU
 /// cannot give us a window.
 pub fn open_ui(mut r: ui.app.Runner<WindowKey, UiMsg>, m: UiModel) -> bool needs { ui.WindowHost, BarPlacement } {
-    BarPlacement.anchor_bottom(BAR_MARGIN)
+    place_bar(m)
     r.set_quit_policy(.Explicit)
     // Should the last window go during a turn, `next` then returns within a second.
     r.set_idle_wait_ms(1_000)
@@ -71,7 +78,7 @@ pub fn run_ui(
     tray_wake: std.os.Fd,
     mut tray: Tray,
 ) -> bool
-needs { ui.WindowHost, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Signals, TrayBus }
+needs { ui.WindowHost, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Signals, TrayBus, BarPlacement }
 {
     let engine_fd = engine_wake.borrow().raw_fd()
     let socket_fd = socket_wake.borrow().raw_fd()
@@ -149,6 +156,23 @@ needs { ui.WindowHost, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process, 
                         },
                         .CloseSettings => state.settings_open = false,
                         .BarLost => state.bar_generation += 1,
+                        .ShowTab { tab } => {
+                            state.tab = tab
+                            state.notice = ""
+                        },
+                        .Send { line } => {
+                            state.notice = ""
+                            let _ = requests.send(.Window { line: line.clone() })
+                            wake_up(tray_wake)
+                        },
+                        .Draft { text } => state.draft = text.clone(),
+                        .AddTerm => if state.draft.trim() != "" {
+                            let term: str = state.draft.trim().clone()
+                            state.draft = ""
+                            state.notice = ""
+                            let _ = requests.send(.Window { line: "vocab add $term" })
+                            wake_up(tray_wake)
+                        },
                         .CopyTranscript => try {
                             copy_text(state.last_transcript)?
                             state.copied = true

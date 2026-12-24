@@ -6,13 +6,13 @@ pub struct SideEffectError { message: str }
 
 pub service Mic {
     /// Sends `Input.Audio` to `out` until a message arrives on `stop` or `stop` closes. Audio is
-    /// 16 kHz mono f32. Does not send CaptureEnded.
-    fn record(stop: std.sync.Channel<CaptureControl>, out: std.sync.Channel<Input>) fails { SideEffectError };
+    /// 16 kHz mono f32. Does not send CaptureEnded. `source` is a PipeWire source name, empty for
+    /// the default.
+    fn record(source: str, stop: std.sync.Channel<CaptureControl>, out: std.sync.Channel<Input>) fails { SideEffectError };
 }
 
-@derive(std.Eq, Copy)
 pub enum CaptureControl {
-    Start,
+    Start { microphone: str, prefer_builtin: bool },
     Stop,
 }
 
@@ -31,7 +31,7 @@ pub service Events {
 
 /// Hands over `samples` at once, then waits to be stopped.
 pub layer FileMic(samples: Vec<f32>): Mic {
-    fn record(stop: std.sync.Channel<CaptureControl>, out: std.sync.Channel<Input>) fails { SideEffectError } {
+    fn record(source: str, stop: std.sync.Channel<CaptureControl>, out: std.sync.Channel<Input>) fails { SideEffectError } {
         let _ = out.send(.Audio { samples: samples.clone() })
         try { let _ = stop.recv()? } catch { std.sync.ChannelClosed {} => () }
     }
@@ -89,16 +89,22 @@ priv fn stop_requested(stop: std.sync.Channel<CaptureControl>) -> bool {
     }
 }
 
-/// The default microphone through PipeWire.
+/// A microphone through PipeWire.
 pub layer PwRecordMic: Mic needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
-    fn record(stop: std.sync.Channel<CaptureControl>, out: std.sync.Channel<Input>) fails { SideEffectError } {
+    fn record(source: str, stop: std.sync.Channel<CaptureControl>, out: std.sync.Channel<Input>) fails { SideEffectError } {
         // --raw matters: without it pw-record writes a Sun .au header and big-endian samples.
         // stdbuf matters too: pw-record buffers stdout in 4 KiB blocks (128 ms), which would delay
         // the level meter and lose the end of the speech when the process is killed.
-        let command = std.sys.RawCommand.new(argv([
+        let words: Vec<str> = [
             "stdbuf", "-o0", "pw-record", "--raw", "--rate", "16000", "--channels", "1", "--format", "s16",
-            "--latency", "20ms", "-",
-        ]))
+            "--latency", "20ms",
+        ]
+        if source != "" {
+            words.push("--target")
+            words.push(source.clone())
+        }
+        words.push("-")
+        let command = std.sys.RawCommand.new(argv(words.view_of()))
         let options = std.sys.SpawnOptions {
             stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
         }
@@ -215,11 +221,16 @@ priv fn log_event(event: EngineEvent) needs { std.sys.Stdio } {
     }
 }
 
-/// What the UI task hears about, from the engine and the socket.
+/// What the UI task hears about, from the engine, the control task and the downloader.
 pub enum UiEvent {
     Engine { event: EngineEvent },
     OpenSettings,
     ReloadTheme,
+    /// The settings, models or readiness changed.
+    Snapshot { snapshot: Snapshot },
+    Download { progress: Option<Progress> },
+    /// The answer to the last thing the settings window asked for.
+    Notice { text: str },
 }
 
 /// Queues `event` and writes a byte to `wake`, which the main thread's poll watches.

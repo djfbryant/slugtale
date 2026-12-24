@@ -70,6 +70,7 @@ pub fn surface(v: Vial, x: f32) -> f32 {
     let edge = std.f32.max(0.0f32, 1.0f32 - std.f32.min(x - BORE_L, BORE_R - x) / 8.0f32)
     let tilt = std.f32.max(-2.6f32, std.f32.min(2.6f32, v.speed * 0.022f32))
     let wave = match v.state {
+        .Listening => 0.3,
         .Recording => 0.4f32 + v.fill * 0.043f32,
         .Transcribing => 0.42,
         _ => 0.0,
@@ -239,6 +240,7 @@ priv fn crack(mut out: Vec<Shape>, p: Palette) {
 /// What the label says: the recording time, or the state.
 pub fn label_text(v: Vial) -> str {
     match v.state {
+        .Listening => "LISTENING",
         .Recording => {
             let seconds = std.f32.max(v.time, 0.0f32).to_u64()
             let rest = seconds % 60
@@ -263,13 +265,19 @@ priv fn label(mut out: Vec<Shape>, v: Vial, p: Palette) {
     for x in [90.0f32, 92.0f32, 93.0f32, 96.0f32] {
         wash(mut out, x, 25.0, 1.0, 15.0, 0.0, ink, 0.65, paper)
     }
-    let size = if v.state == VialState.Recording { 12.0f32 } else { 11.0f32 }
+    let size = if v.state == VialState.Recording { 12.0f32 } else if v.state == VialState.Listening { 10.0f32 } else { 11.0f32 }
     let cx = match v.state {
         .Transcribing | .Skipped => 54.0,
+        .Listening => 62.0,
         _ => 60.0,
     }
     out.push(.Text { text: label_text(v), cx, baseline: 37.0, size, rgb: ink })
     match v.state {
+        // Listening: a hollow light, so it does not look like recording.
+        .Listening => {
+            fill(mut out, 24.0, 29.0, 8.0, 8.0, 4.0, ink)
+            fill(mut out, 25.8, 30.8, 4.4, 4.4, 2.2, paper)
+        },
         // The recording light.
         .Recording => wash(mut out, 30.0, 29.0, 7.0, 7.0, 3.5, BLOOD_FACE, 0.78f32 + 0.22f32 * std.f32.cos(v.clock * 5.0f32), paper),
         .Typed => {

@@ -1,0 +1,52 @@
+namespace slugtale
+
+priv fn refuses(mut s: Settings, key: str, value: str) -> bool {
+    try { s.set(key, value)?; false } catch { SettingsError { .. } => true }
+}
+
+test "the defaults hold to talk with the recommended model" {
+    let s = parse_settings("")
+    assert s.model == "parakeet-v2" && s.mode == DictationMode.Hold && s.cleanup && s.prefer_builtin
+    assert s.bar_position == BarPosition.BottomCenter && s.vocabulary.len() == 0
+}
+
+test "settings survive being written and read back" {
+    let s = Settings {}
+    s.set("model", "parakeet-v3")?
+    s.set("language", "de")?
+    s.set("mode", "voice")?
+    s.set("microphone", "alsa_input.usb \"quoted\"")?
+    s.set("prefer-builtin", "off")?
+    s.set("bar-position", "bottom-right")?
+    s.set("monitor", "DP-1")?
+    s.set("cleanup", "off")?
+    s.add_term("Hyprland")?
+    s.add_term("Blood, the language")?
+    let back = parse_settings(s.serialize())
+    for key in ["model", "language", "mode", "microphone", "prefer-builtin", "bar-position", "monitor", "cleanup"] {
+        assert back.value(key) == s.value(key)
+    }
+    assert back.vocabulary.len() == 2 && back.vocabulary[1] == "Blood, the language"
+}
+
+test "a bad or unknown line keeps the default" {
+    let s = parse_settings("mode = \"sing\"\nwhat = 1\n# mode = \"voice\"\ncleanup = false\nvocabulary = [1, 2\n")
+    assert s.mode == DictationMode.Hold && !s.cleanup && s.vocabulary.len() == 0
+}
+
+test "values that do not apply are refused" {
+    let s = Settings {}
+    assert refuses(mut s, "mode", "sing")
+    assert refuses(mut s, "cleanup", "maybe")
+    assert refuses(mut s, "bar-position", "top")
+    assert refuses(mut s, "colour", "red")
+}
+
+test "a term is tidied, respelled rather than repeated, and removed" {
+    let s = Settings {}
+    s.add_term("  git   hub ")?
+    s.add_term("Git Hub")?
+    assert s.vocabulary.len() == 1 && s.vocabulary[0] == "Git Hub"
+    s.remove_term("Git Hub")?
+    assert s.vocabulary.len() == 0
+}
