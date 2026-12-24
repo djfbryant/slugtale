@@ -1,0 +1,111 @@
+/// The `slugtale` command line. Everything here runs against whichever Transcriber is provided.
+namespace slugtale
+
+/// Local, private dictation.
+@derive(cli.Command)
+@cli.Command(name: "slugtale")
+pub enum Cli {
+    /// Transcribe a WAV file and print the text.
+    Transcribe {
+        @cli.Command(positional: true, value_name: "FILE", help: "WAV file to transcribe")
+        file: str,
+        @cli.Command(value_name: "PATH", help: "Speech model (GGUF) to use instead of the default")
+        model: Option<str>,
+    },
+    /// Run the dictation daemon: record on request, transcribe, type the text.
+    Daemon {
+        @cli.Command(value_name: "PATH", help: "Speech model (GGUF) to use instead of the default")
+        model: Option<str>,
+        @cli.Command(value_name: "WAV", help: "Use this file as the microphone (testing)")
+        audio_file: Option<str>,
+        @cli.Command(help: "Log the text instead of typing it; touch neither clipboard nor notifications")
+        dry_run: bool,
+        @cli.Command(help: "Run without the dictation bar and settings window")
+        no_ui: bool,
+        @cli.Command(help: "Show no icon in the system tray")
+        no_tray: bool,
+    },
+    /// Start recording.
+    Start,
+    /// Stop recording and type what was said.
+    Stop,
+    /// Start or stop recording.
+    Toggle,
+    /// Print idle, recording or transcribing.
+    Status,
+    /// Open the settings window.
+    Settings,
+    /// Read the Omarchy theme again.
+    ReloadTheme,
+}
+
+@derive(std.Eq, std.Show)
+pub struct CommandError { message: str }
+
+pub fn read_samples(path: str) -> Vec<f32> needs { std.sys.Fs } fails { CommandError } {
+    let data = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => fail CommandError { message: "cannot read $path" },
+    }
+    try { decode_wav_16k(data.view_of())? } catch {
+        WavError { reason } => fail CommandError { message: "$path: $reason" },
+    }
+}
+
+/// Transcript to stdout; load and transcribe times to stderr. `load_ns` is how long providing
+/// the Transcriber took.
+pub fn transcribe_samples(samples: [f32], load_ns: u64) -> u8
+needs { Transcriber, std.sys.Clock, std.sys.Stdio }
+{
+    let start = std.sys.Clock.now()
+    let text = try { Transcriber.transcribe(samples)? } catch {
+        e => return complain(e.message()),
+    }
+    let spent = std.sys.Clock.now() - start
+    try { std.sys.Stdio.write_out("$text\n")? } catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    std.sys.Stdio.eprintln("load: ${load_ns / 1_000_000} ms")
+    std.sys.Stdio.eprintln("transcribe: ${spent / 1_000_000} ms")
+    0
+}
+
+pub fn model_path(model: Option<str>, spec: ModelSpec) -> str needs { std.sys.Env } {
+    match model {
+        .Some(p) => p.clone(),
+        .None => default_model_path(std.sys.Env.var("HOME") ?? "", spec),
+    }
+}
+
+/// Every command but `daemon`, which main.blood runs.
+///
+/// `transcribe`: reads the WAV, checks the model, then hands the model path and samples to
+/// `engine`, which provides a Transcriber. Returns the exit code.
+pub fn run_command(command: Cli, spec: ModelSpec, engine: (str, [f32]) -> u8) -> u8
+needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Unix, std.sys.Net }
+{
+    match command {
+        .Transcribe { file, model } => {
+            let path = model_path(model, spec)
+            // Read the audio first: a bad WAV should fail before the slow model check.
+            let samples = try { read_samples(file)? } catch {
+                CommandError { message } => return complain(message),
+            }
+            try { check_model(spec, path)? } catch {
+                e => return complain(e.message()),
+            }
+            engine(path, samples.view_of())
+        },
+        .Start => client(.Start),
+        .Stop => client(.Stop),
+        .Toggle => client(.Toggle),
+        .Status => client(.Status),
+        .Settings => ui_client(.Settings),
+        .ReloadTheme => ui_client(.ReloadTheme),
+        .Daemon { .. } => complain("the daemon cannot run here"),
+    }
+}
+
+pub fn complain(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("slugtale: $message")
+    1
+}

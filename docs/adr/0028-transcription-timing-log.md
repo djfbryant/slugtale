@@ -1,5 +1,7 @@
 # Always-On Local Transcription Timing Log
 
+> Superseded by ADR-0029 (Blood rewrite).
+
 Slugtale writes one Transcription Timing line per Dictation Segment to a local file beside the Usage File. Each line names the engine and model, the audio length, the transcription time, and a character count. It holds no audio and no transcription text, so it is not Dictation History (ADR-0002) and not telemetry (ADR-0019).
 
 The log is always on: it is not gated by the diagnostic logging setting or by Usage storage, because a slow dictation must be explainable on the machine where it happened without the user having opted in first. A failed write is skipped and never fails a dictation.

@@ -1,0 +1,167 @@
+/// The UI's colours, taken from the active Omarchy theme.
+namespace slugtale
+
+/// Each colour is `0xrrggbb`.
+@derive(std.Eq, std.Show, Copy)
+pub struct Palette {
+    background: u32,
+    surface: u32,
+    foreground: u32,
+    /// Secondary text.
+    dim: u32,
+    /// Quiet marks, and the vial's glass wall and neck ring.
+    muted: u32,
+    /// The theme's `selection`: the tint in the vial's glass.
+    selection: u32,
+    accent: u32,
+    accent_bright: u32,
+    red: u32,
+    green: u32,
+}
+
+/// The "blood" palette, used for anything the theme does not say.
+pub fn Palette.blood() -> Palette {
+    Palette {
+        background: 0x0d0406,
+        surface: 0x1a0a0e,
+        foreground: 0xf3e6e8,
+        dim: 0xb49399,
+        muted: 0x87505a,
+        selection: 0x54202b,
+        accent: 0xd4142c,
+        accent_bright: 0xff3b4e,
+        red: 0xff3b4e,
+        green: 0x8fd694,
+    }
+}
+
+priv fn hex_colour(text: str) -> Option<u32> {
+    if text.len() < 7 || text.byte(0) != 35u8 { return .None } // '#'
+    let value = 0u32
+    for i in 1..7 {
+        match std.enc.hex_nibble(text.byte(i)) {
+            .Some(n) => value = value * 16u32 + n.to_u32(),
+            .None => return .None,
+        }
+    }
+    .Some(value)
+}
+
+/// The colour of a `key = "#rrggbb"` line, or `None` for any other line.
+priv fn theme_line(line: str, key: str) -> Option<u32> {
+    let bare: str = line.trim()
+    if !bare.starts_with(key) { return .None }
+    let rest: str = try { std.text.strip_prefix(bare, key)? } catch { std.NotFound {} => return .None }
+    let after: str = rest.trim()
+    if !after.starts_with("=") { return .None }
+    let quoted: str = try { std.text.strip_prefix(after, "=")? } catch { std.NotFound {} => return .None }
+    let value: str = quoted.trim()
+    if !value.starts_with("\"") { return .None }
+    let inner: str = try { std.text.strip_prefix(value, "\"")? } catch { std.NotFound {} => return .None }
+    hex_colour(inner)
+}
+
+priv fn theme_colour(lines: Vec<str>, key: str) -> Option<u32> {
+    for i in 0..lines.len() {
+        if theme_line(lines[i], key) is .Some(colour) { return .Some(colour) }
+    }
+    .None
+}
+
+/// Halfway-style blend of two `0xrrggbb` colours, `percent` of the way from `a` to `b`.
+pub fn blend(a: u32, b: u32, percent: u32) -> u32 {
+    let out = 0u32
+    for i in 0..3u32 {
+        let shift = i * 8u32
+        let x = (a >> shift) & 255u32
+        let y = (b >> shift) & 255u32
+        out |= ((x * (100u32 - percent) + y * percent) / 100u32) << shift
+    }
+    out
+}
+
+/// Reads Omarchy's flat colors.toml. A key that is missing or malformed keeps the blood colour.
+pub fn parse_theme(text: str) -> Palette {
+    let lines = std.text.lines(text)
+    let base = Palette.blood()
+    let foreground = theme_colour(lines, "foreground") ?? base.foreground
+    let accent_key = theme_colour(lines, "accent")
+    let accent_bright = match accent_key {
+        .Some(accent) => blend(accent, foreground, 30u32),
+        .None => base.accent_bright,
+    }
+    Palette {
+        background: theme_colour(lines, "background") ?? base.background,
+        surface: theme_colour(lines, "lighter_background") ?? base.surface,
+        foreground,
+        dim: theme_colour(lines, "dark_foreground") ?? base.dim,
+        muted: theme_colour(lines, "muted") ?? base.muted,
+        selection: theme_colour(lines, "selection") ?? base.selection,
+        accent: accent_key ?? base.accent,
+        accent_bright,
+        red: theme_colour(lines, "red") ?? base.red,
+        green: theme_colour(lines, "green") ?? base.green,
+    }
+}
+
+// --- The vial (docs/blood-rewrite/bar-vial-v2.html) ---
+// Blood and paper keep these colours in every theme.
+
+pub const BLOOD_BODY: u32 = 0xa00920
+pub const BLOOD_FACE: u32 = 0xd4142c
+pub const BLOOD_DEEP: u32 = 0x7a0716
+pub const BLOOD_CLOT: u32 = 0x490310
+pub const BLOOD_BRIGHT: u32 = 0xff3b4e
+pub const BUBBLE_RIM: u32 = 0xff8290
+pub const BUBBLE_CORE: u32 = 0x820419
+pub const VIAL_SHADOW: u32 = 0x08030a
+pub const VIAL_WHITE: u32 = 0xffffff
+pub const LABEL_PAPER: u32 = 0xf3eee1
+pub const LABEL_PAPER_FAILED: u32 = 0xffd6da
+pub const LABEL_INK_FAILED: u32 = 0xaa081e
+
+/// `a` moved `amount` (0..1) of the way to `b`, in sRGB as a browser canvas blends.
+pub fn mix_rgb(a: u32, b: u32, amount: f32) -> u32 {
+    let out = 0u32
+    for i in 0..3u32 {
+        let shift = i * 8u32
+        let x = ((a >> shift) & 255u32).to_f32()
+        let y = ((b >> shift) & 255u32).to_f32()
+        out |= std.f32.round(x + (y - x) * amount).to_u32() << shift
+    }
+    out
+}
+
+priv fn linear(channel: u32) -> f32 {
+    let c = channel.to_f32() / 255.0f32
+    if c <= 0.04045f32 { c / 12.92f32 } else { std.f32.pow((c + 0.055f32) / 1.055f32, 2.4f32) }
+}
+
+priv fn luminance(rgb: u32) -> f32 {
+    0.2126f32 * linear((rgb >> 16u32) & 255u32) + 0.7152f32 * linear((rgb >> 8u32) & 255u32)
+        + 0.0722f32 * linear(rgb & 255u32)
+}
+
+/// The GPU blends in linear light, the mockup's canvas in sRGB. The opacity which, over `under`,
+/// gives `ink` the brightness that `alpha` gives it in the mockup.
+pub fn seen_alpha(ink: u32, under: u32, alpha: f32) -> f32 {
+    let from = luminance(under)
+    let span = luminance(ink) - from
+    if std.f32.abs(span) < 0.001f32 { return alpha }
+    let wanted = luminance(mix_rgb(under, ink, alpha)) - from
+    std.f32.min(std.f32.max(wanted / span, 0.0f32), 1.0f32)
+}
+
+pub fn theme_path(home: str) -> str {
+    "$home/.local/state/omarchy/current/theme/colors.toml"
+}
+
+/// The palette in the theme file at `path`; the blood palette when it cannot be read.
+pub fn load_theme(path: str) -> Palette needs { std.sys.Fs } {
+    try {
+        let data = std.sys.Fs.read(path)?
+        parse_theme(std.text.from_utf8_lossy(data.view_of()))
+    } catch {
+        _ => Palette.blood(),
+    }
+}

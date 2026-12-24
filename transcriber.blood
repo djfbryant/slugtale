@@ -1,0 +1,89 @@
+/// The Transcriber: turns 16 kHz mono samples into text. A layer loads its engine once, when it
+/// is provided, and serves any number of utterances until the `provide` block ends.
+namespace slugtale
+
+@derive(std.Eq, std.Show)
+pub enum TranscribeError {
+    LoadFailed { reason: str },
+    RunFailed { reason: str },
+    BadText,
+}
+
+pub fn TranscribeError.message(e: TranscribeError) -> str {
+    match e {
+        .LoadFailed { reason } => "could not load the model: $reason",
+        .RunFailed { reason } => "transcription failed: $reason",
+        .BadText => "transcribe.cpp returned text that is not UTF-8",
+    }
+}
+
+pub service Transcriber {
+    /// `samples` is 16 kHz mono in [-1, 1].
+    fn transcribe(samples: [f32]) -> str fails { TranscribeError };
+    /// Where the model is running, such as "vulkan" or "cpu".
+    fn backend() -> str;
+}
+
+/// The C shim in native/shim.c.
+/// Shareable so the daemon's model task can call it; only that task does.
+pub shareable extern service Native {
+    fn open(path: [u8]) -> i64 = "slug_open"
+    fn close(handle: i64) = "slug_close"
+    fn run(handle: i64, samples: [f32]) -> i32 = "slug_run"
+    fn text(handle: i64, mut out: [u8]) -> u64 = "slug_text"
+    fn status_text(status: i32, mut out: [u8]) -> u64 = "slug_status_text"
+    fn backend_text(handle: i64, mut out: [u8]) -> u64 = "slug_backend"
+}
+
+priv fn session_backend(handle: i64) -> str needs { Native } {
+    let out: Vec<u8> = Vec.filled(64, 0u8)
+    let len = Native.backend_text(handle, mut out.items.slice_mut(0, 64))
+    out.truncate(std.num.min(len, 64))
+    try { std.text.from_utf8(out)? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn status_reason(status: i32) -> str needs { Native } {
+    let out: Vec<u8> = Vec.filled(256, 0u8)
+    let len = Native.status_text(status, mut out.items.slice_mut(0, 256))
+    out.truncate(std.num.min(len, 256))
+    try { std.text.from_utf8(out)? } catch { std.Malformed { .. } => "unknown error" }
+}
+
+priv fn open_session(path: str) -> i64 needs { Native } fails { TranscribeError } {
+    let handle = Native.open(std.bytes.of_str(path))
+    if handle <= 0 {
+        fail TranscribeError.LoadFailed { reason: status_reason((0 - handle).to_i32()) }
+    }
+    handle
+}
+
+priv fn run_session(handle: i64, samples: [f32]) -> str needs { Native } fails { TranscribeError } {
+    let status = Native.run(handle, samples)
+    if status != 0 {
+        fail TranscribeError.RunFailed { reason: status_reason(status) }
+    }
+    let empty: Vec<u8> = []
+    let len = Native.text(handle, mut empty.items.slice_mut(0, 0))
+    let out: Vec<u8> = Vec.filled(len, 0u8)
+    let _ = Native.text(handle, mut out.items.slice_mut(0, len))
+    try { std.text.from_utf8(out)? } catch { std.Malformed { .. } => fail TranscribeError.BadText }
+}
+
+priv fn close_session(handle: i64) needs { Native } {
+    Native.close(handle)
+}
+
+/// Parakeet (or any GGUF transcribe.cpp supports) loaded from `path`.
+pub layer Parakeet(path: str): Transcriber needs { Native } fails { TranscribeError } {
+    let handle: i64 = open_session(path)?
+    defer close_session(handle)
+
+    fn transcribe(samples: [f32]) -> str fails { TranscribeError } { run_session(handle, samples)? }
+    fn backend() -> str { session_backend(handle) }
+}
+
+/// Answers `reply` for any audio, naming how many samples it was given.
+pub layer FakeTranscriber(reply: str): Transcriber {
+    fn transcribe(samples: [f32]) -> str fails { TranscribeError } { "$reply (${samples.len()} samples)" }
+    fn backend() -> str { "fake" }
+}

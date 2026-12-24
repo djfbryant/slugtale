@@ -1,0 +1,46 @@
+namespace slugtale
+
+priv fn fake_engine(path: str, samples: [f32]) -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+    provide { FakeTranscriber("heard via $path") } { transcribe_samples(samples, 5_000_000) }
+}
+
+priv fn run(args: Vec<str>) -> u8
+needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Unix, std.sys.Net }
+{
+    let command = try { cli.parse<Cli>(args)? } catch { u => return cli.report(u) }
+    run_command(command, abc_spec(), fake_engine)
+}
+
+priv fn write_wav(path: str) needs { std.sys.Fs } {
+    let data = try { audio.encode_wav_mono_i16([0.0f32, 0.5f32, 0.0f32], 16000)? } catch { _ => [] }
+    try { std.sys.Fs.write(path, data)? } catch { std.sys.IoError { .. } => () }
+}
+
+test "transcribe prints the text on stdout and the times on stderr" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Unix.Live, std.sys.Net.Live } {
+        write_wav("a.wav")
+        std.sys.write_text("m.gguf", "abc")?
+        assert run(["transcribe", "a.wav", "--model", "m.gguf"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "heard via m.gguf (3 samples)\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "load: 5 ms\ntranscribe: 0 ms\n"
+    }
+}
+
+test "without --model the default path is checked, and a missing model stops the run" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Unix.Live, std.sys.Net.Live } {
+        std.sys.Env.TestControl.set("HOME", "/home/u")
+        write_wav("a.wav")
+        assert run(["transcribe", "a.wav"]) == 1
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()?.contains(
+            "model not found: /home/u/.local/share/slugtale/models/abc.gguf")
+    }
+}
+
+test "an unreadable WAV and a usage error are reported" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Unix.Live, std.sys.Net.Live } {
+        assert run(["transcribe", "nope.wav", "--model", "m"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "slugtale: cannot read nope.wav\n"
+        assert run(["transcribe"]) == 2
+    }
+}

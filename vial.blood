@@ -1,0 +1,351 @@
+/// The blood vial as a list of flat shapes, ported from docs/blood-rewrite/bar-vial-v2.html with
+/// its numbers. Coordinates are the mockup's 248x56. Pure; views.blood paints the list in order.
+namespace slugtale
+
+pub const VIAL_W: f32 = 248.0
+pub const VIAL_H: f32 = 56.0
+
+pub enum Shape {
+    /// A rounded rect.
+    Fill { x: f32, y: f32, w: f32, h: f32, radius: f32, rgb: u32, alpha: f32 },
+    /// A stroke with round ends.
+    Line { ax: f32, ay: f32, bx: f32, by: f32, width: f32, rgb: u32, alpha: f32 },
+    /// Bold monospace centred on `cx`, standing on `baseline`.
+    Text { text: str, cx: f32, baseline: f32, size: f32, rgb: u32 },
+}
+
+// The bore: x 9..206, y 19..47, with a round heel of radius 14 on the left.
+priv const BORE_L: f32 = 9.0
+priv const BORE_R: f32 = 206.0
+priv const BORE_T: f32 = 19.0
+priv const BORE_B: f32 = 47.0
+priv const HEEL: f32 = 14.0
+
+priv fn fill(mut out: Vec<Shape>, x: f32, y: f32, w: f32, h: f32, radius: f32, rgb: u32, alpha: f32 = 1.0) {
+    if w > 0.0 && h > 0.0 && alpha > 0.0 {
+        out.push(.Fill { x, y, w, h, radius, rgb, alpha })
+    }
+}
+
+priv fn line(mut out: Vec<Shape>, ax: f32, ay: f32, bx: f32, by: f32, width: f32, rgb: u32, alpha: f32 = 1.0) {
+    out.push(.Line { ax, ay, bx, by, width, rgb, alpha })
+}
+
+/// An opaque rect with its own radius at each corner, built from rounded and square pieces.
+/// Corners on one side must share a radius or be square.
+priv fn shape(mut out: Vec<Shape>, x: f32, y: f32, w: f32, h: f32, tl: f32, tr: f32, br: f32, bl: f32, rgb: u32) {
+    let left = std.f32.max(tl, bl)
+    let right = std.f32.max(tr, br)
+    fill(mut out, x + left - 0.25f32, y, w - left - right + 0.5f32, h, 0.0, rgb)
+    fill(mut out, x, y + tl, left, h - tl - bl, 0.0, rgb)
+    fill(mut out, x + w - right, y + tr, right, h - tr - br, 0.0, rgb)
+    if tl > 0.0 { fill(mut out, x, y, 2.0f32 * tl, std.f32.min(2.0f32 * tl, h), tl, rgb) }
+    if tr > 0.0 { fill(mut out, x + w - 2.0f32 * tr, y, 2.0f32 * tr, std.f32.min(2.0f32 * tr, h), tr, rgb) }
+    let low = std.f32.min(2.0f32 * br, h)
+    if br > 0.0 { fill(mut out, x + w - 2.0f32 * br, y + h - low, 2.0f32 * br, low, br, rgb) }
+    let low = std.f32.min(2.0f32 * bl, h)
+    if bl > 0.0 { fill(mut out, x, y + h - low, 2.0f32 * bl, low, bl, rgb) }
+}
+
+/// Where the bore begins at height `y`.
+priv fn bore_left(y: f32) -> f32 {
+    let dy = y - (BORE_T + HEEL)
+    BORE_L + HEEL - std.f32.sqrt(std.f32.max(HEEL * HEEL - dy * dy, 0.0f32))
+}
+
+/// Half the bore's height at `x`.
+priv fn bore_half(x: f32) -> f32 {
+    let dx = std.f32.max(BORE_L + HEEL - x, 0.0f32)
+    std.f32.sqrt(std.f32.max(HEEL * HEEL - dx * dx, 0.0f32))
+}
+
+priv fn within_bore(x: f32, y: f32) -> bool {
+    let half = bore_half(x)
+    y >= BORE_T + HEEL - half && y < BORE_T + HEEL + half
+}
+
+/// Height of the liquid's surface at `x`: lower where the liquid meets the glass, tilted by its
+/// speed, and rippled while recording and analysing.
+pub fn surface(v: Vial, x: f32) -> f32 {
+    let edge = std.f32.max(0.0f32, 1.0f32 - std.f32.min(x - BORE_L, BORE_R - x) / 8.0f32)
+    let tilt = std.f32.max(-2.6f32, std.f32.min(2.6f32, v.speed * 0.022f32))
+    let wave = match v.state {
+        .Recording => 0.4f32 + v.fill * 0.043f32,
+        .Transcribing => 0.42,
+        _ => 0.0,
+    }
+    let ripple = std.f32.sin(x * 0.096f32 + v.clock * 6.0f32)
+        + 0.42f32 * std.f32.sin(x * 0.21f32 - v.clock * 8.0f32)
+    BORE_B - v.fill + std.f32.min(1.0f32, v.fill / 4.0f32)
+        * (tilt * (x - 144.0f32) / 60.0f32 - 3.0f32 * edge * edge + wave * ripple)
+}
+
+priv fn has_blood(v: Vial) -> bool { v.fill > 0.1 }
+
+/// The liquid's colour at height `y`, `depth` below its surface.
+priv fn blood_at(y: f32, depth: f32) -> u32 {
+    let rgb = if depth < 3.0 { BLOOD_FACE } else { BLOOD_BODY }
+    let rgb = if y >= 39.0 { mix_rgb(rgb, BLOOD_DEEP, 0.72) } else { rgb }
+    if y >= 44.0 { mix_rgb(rgb, BLOOD_CLOT, 0.65) } else { rgb }
+}
+
+/// What lies under a mark at (`x`, `y`) inside the bore.
+priv fn inside(v: Vial, p: Palette, x: f32, y: f32) -> u32 {
+    let top = surface(v, x)
+    if has_blood(v) && y >= top {
+        blood_at(y, y - top)
+    } else {
+        let glass = mix_rgb(p.background, p.selection, 0.45)
+        if y >= 39.0 { mix_rgb(glass, p.foreground, 0.06) } else { glass }
+    }
+}
+
+/// A translucent mark over `under`, as the mockup's canvas would show it.
+priv fn wash(mut out: Vec<Shape>, x: f32, y: f32, w: f32, h: f32, radius: f32, rgb: u32, alpha: f32, under: u32) {
+    fill(mut out, x, y, w, h, radius, rgb, seen_alpha(rgb, under, alpha))
+}
+
+/// A translucent mark across the bore, in 1-point rows so its left end follows the heel and each
+/// row is matched to what is under it.
+priv fn bore_wash(mut out: Vec<Shape>, v: Vial, p: Palette, x0: f32, x1: f32, y0: f32, y1: f32, slant: f32, rgb: u32, alpha: f32) {
+    let y = y0
+    while y < y1 {
+        let h = std.f32.min(1.0f32, y1 - y)
+        let mid = y + h * 0.5f32
+        let shift = slant * (mid - BORE_T) / (BORE_B - BORE_T)
+        let left = std.f32.max(x0 - shift, bore_left(mid))
+        let right = std.f32.min(x1 - shift, BORE_R)
+        if right > left { wash(mut out, left, y, right - left, h, 0.0, rgb, alpha, inside(v, p, (left + right) * 0.5f32, mid)) }
+        y += h
+    }
+}
+
+/// The liquid, a column a point wide at a time, then the bright meniscus along its top.
+priv fn blood(mut out: Vec<Shape>, v: Vial) {
+    let x = BORE_L
+    while x < BORE_R {
+        let mid = x + 0.5f32
+        let half = bore_half(mid)
+        let top = surface(v, mid)
+        let from = std.f32.max(top, BORE_T + HEEL - half)
+        let to = std.f32.min(BORE_B, BORE_T + HEEL + half)
+        // Overlaps the next column so no seam shows at fractional scales.
+        let w = std.f32.min(1.5f32, BORE_R - x)
+        // One rect between each pair of colour changes.
+        let y = from
+        while y < to {
+            let next = to
+            for edge in [top + 3.0f32, 39.0f32, 44.0f32] {
+                if edge > y + 0.01f32 && edge < next { next = edge }
+            }
+            let mid_y = (y + next) * 0.5f32
+            let extra = if next < to { 0.25f32 } else { 0.0f32 }
+            fill(mut out, x, y, w, next - y + extra, 0.0, blood_at(mid_y, mid_y - top))
+            y = next
+        }
+        x += 1.0f32
+    }
+    // Only the half of the mockup's 1.8 stroke below the surface survives its clip.
+    let x = BORE_L
+    while x < BORE_R {
+        let next = std.f32.min(x + 3.0f32, BORE_R)
+        let ya = surface(v, x) + 0.45f32
+        let yb = surface(v, next) + 0.45f32
+        if within_bore(x, ya) && within_bore(next, yb) { line(mut out, x, ya, next, yb, 0.9, BLOOD_BRIGHT) }
+        x = next
+    }
+}
+
+priv const BUBBLE_RADII: [f32; 6] = [1.5, 0.95, 1.1, 1.8, 0.85, 1.2]
+
+/// Six bubbles rising through the liquid while the microphone hears a voice.
+priv fn bubbles(mut out: Vec<Shape>, v: Vial) {
+    for i in 0..6u64 {
+        let n = i.to_f32()
+        let age = (v.clock * (0.7f32 + n * 0.07f32) + n * 0.39f32) % 1.0f32
+        let x = 108.0f32 + n * 16.0f32 + std.f32.sin(v.clock * 5.0f32 + n) * 1.4f32
+        let y = BORE_B - age * 22.0f32
+        let r = BUBBLE_RADII[i]
+        let top = surface(v, x)
+        if y - r < top + 0.6f32 { continue }
+        let under = blood_at(y, y - top)
+        let rim = mix_rgb(under, BUBBLE_RIM, 0.65)
+        fill(mut out, x - r, y - r, r * 2.0f32, std.f32.min(r * 2.0f32, BORE_B - y + r), r, rim)
+        fill(mut out, x - r + 0.35f32, y - r + 0.65f32, r * 1.45f32, std.f32.min(r * 1.45f32, BORE_B - y + r - 0.65f32), r, BUBBLE_CORE)
+        fill(mut out, x - 0.55f32, y - r, 0.95, 0.65, 0.3, mix_rgb(rim, VIAL_WHITE, 0.75))
+    }
+}
+
+/// The wall, the air gap and the bore, all with the same rounded heel.
+priv fn glass(mut out: Vec<Shape>, p: Palette) {
+    shape(mut out, 5.0, 15.0, 202.0, 36.0, 18.0, 3.0, 3.0, 18.0, p.muted)
+    shape(mut out, 6.0, 16.0, 201.0, 34.0, 17.0, 2.0, 2.0, 17.0, mix_rgb(p.muted, p.foreground, 0.57))
+    shape(mut out, 7.0, 17.0, 200.0, 32.0, 16.0, 2.0, 2.0, 16.0, p.selection)
+    let bore = mix_rgb(p.background, p.selection, 0.45)
+    shape(mut out, BORE_L, BORE_T, BORE_R - BORE_L, BORE_B - BORE_T, HEEL, 0.0, 0.0, HEEL, bore)
+    let y = 39.0f32
+    while y < BORE_B {
+        let left = bore_left(y + 0.5f32)
+        fill(mut out, left, y, BORE_R - left, 1.0, 0.0, mix_rgb(bore, p.foreground, 0.06))
+        y += 1.0f32
+    }
+}
+
+/// The centrifuge sweep, the Typed flash, and the reflections and scale on the glass.
+priv fn glazing(mut out: Vec<Shape>, v: Vial, p: Palette) {
+    let fg = p.foreground
+    let typed = v.state == VialState.Typed
+    let scanning = v.state == VialState.Transcribing
+    if scanning || (typed && v.time < 0.45) {
+        let through = if scanning { (v.time % 0.74f32) / 0.74f32 } else { v.time / 0.45f32 }
+        let x = 92.0f32 + 150.0f32 * through
+        bore_wash(mut out, v, p, x - 30.0f32, x + 2.0f32, BORE_T, BORE_B, 12.0, fg, 0.1)
+        bore_wash(mut out, v, p, x - 13.0f32, x + 2.0f32, BORE_T, BORE_B, 12.0, fg, 0.17)
+        bore_wash(mut out, v, p, x, x + 2.0f32, BORE_T, BORE_B, 12.0, fg, 0.65)
+        if typed {
+            let flash = 0.32f32 * std.f32.max(0.0f32, 1.0f32 - std.f32.abs(v.time - 0.2f32) / 0.16f32)
+            if flash > 0.0 { bore_wash(mut out, v, p, BORE_L, BORE_R, BORE_T, BORE_B, 0.0, VIAL_WHITE, flash) }
+        }
+    }
+    // The shade just inside the neck.
+    bore_wash(mut out, v, p, 194.0, BORE_R, BORE_T, BORE_B, 0.0, VIAL_SHADOW, 0.55)
+    bore_wash(mut out, v, p, BORE_L, BORE_R, 19.0, 22.0, 0.0, fg, 0.13)
+    wash(mut out, 17.0, 21.0, 172.0, 1.5, 0.75, VIAL_WHITE, 0.38, inside(v, p, 103.0, 21.75))
+    wash(mut out, 21.0, 44.0, 168.0, 1.0, 0.5, fg, 0.24, inside(v, p, 105.0, 44.5))
+    let gleam = seen_alpha(VIAL_WHITE, inside(v, p, 14.0, 26.0), 0.6)
+    line(mut out, 12.0, 29.0, 14.0, 25.0, 1.7, VIAL_WHITE, gleam)
+    line(mut out, 14.0, 25.0, 17.0, 23.0, 1.7, VIAL_WHITE, gleam)
+    for i in 0..13u64 {
+        let x = 108.0f32 + i.to_f32() * 6.5f32
+        let h = if i % 3 == 0 { 7.0f32 } else { 3.5f32 }
+        wash(mut out, x, 23.0, 1.0, h, 0.5, fg, 0.78, inside(v, p, x, 23.0f32 + h * 0.5f32))
+    }
+}
+
+priv fn crack(mut out: Vec<Shape>, p: Palette) {
+    let fg = p.foreground
+    let glass = mix_rgb(p.background, p.selection, 0.45)
+    let strong = seen_alpha(fg, glass, 0.9)
+    let fine = seen_alpha(fg, glass, 0.8)
+    line(mut out, 151.0, 18.0, 144.0, 31.0, 1.2, fg, strong)
+    line(mut out, 144.0, 31.0, 149.0, 35.0, 1.2, fg, strong)
+    line(mut out, 149.0, 35.0, 139.0, 48.0, 1.2, fg, strong)
+    line(mut out, 144.0, 31.0, 136.0, 33.0, 0.85, fg, fine)
+    line(mut out, 136.0, 33.0, 132.0, 30.0, 0.85, fg, fine)
+    line(mut out, 149.0, 35.0, 159.0, 32.0, 0.85, fg, fine)
+    line(mut out, 159.0, 32.0, 164.0, 34.0, 0.85, fg, fine)
+}
+
+/// What the label says: the recording time, or the state.
+pub fn label_text(v: Vial) -> str {
+    match v.state {
+        .Recording => {
+            let seconds = std.f32.max(v.time, 0.0f32).to_u64()
+            let rest = seconds % 60
+            "${seconds / 60}:${if rest < 10 { "0" } else { "" }}$rest"
+        },
+        .Transcribing => "ANALYSING",
+        .Typed => "TYPED",
+        .Skipped => "NO SPEECH",
+        .Failed => "FAILED",
+    }
+}
+
+/// Printed paper with a folded edge, a short specimen code and the state.
+priv fn label(mut out: Vec<Shape>, v: Vial, p: Palette) {
+    let failed = v.state == VialState.Failed
+    let ink = if failed { LABEL_INK_FAILED } else { p.background }
+    let paper = if failed { LABEL_PAPER_FAILED } else { LABEL_PAPER }
+    wash(mut out, 19.0, 21.0, 81.0, 25.0, 2.0, VIAL_SHADOW, 0.48, inside(v, p, 60.0, 33.0))
+    fill(mut out, 19.0, 21.0, 81.0, 24.0, 2.0, paper)
+    shape(mut out, 19.0, 42.0, 81.0, 3.0, 0.0, 0.0, 2.0, 2.0, mix_rgb(paper, ink, 0.14))
+    if failed { shape(mut out, 19.0, 21.0, 4.0, 24.0, 2.0, 0.0, 0.0, 2.0, BLOOD_FACE) }
+    for x in [90.0f32, 92.0f32, 93.0f32, 96.0f32] {
+        wash(mut out, x, 25.0, 1.0, 15.0, 0.0, ink, 0.65, paper)
+    }
+    let size = if v.state == VialState.Recording { 12.0f32 } else { 11.0f32 }
+    let cx = match v.state {
+        .Transcribing | .Skipped => 54.0,
+        _ => 60.0,
+    }
+    out.push(.Text { text: label_text(v), cx, baseline: 37.0, size, rgb: ink })
+    match v.state {
+        // The recording light.
+        .Recording => wash(mut out, 30.0, 29.0, 7.0, 7.0, 3.5, BLOOD_FACE, 0.78f32 + 0.22f32 * std.f32.cos(v.clock * 5.0f32), paper),
+        .Typed => {
+            line(mut out, 27.0, 32.0, 30.0, 35.0, 2.0, ink)
+            line(mut out, 30.0, 35.0, 36.0, 29.0, 2.0, ink)
+        },
+        .Failed => {
+            fill(mut out, 27.0, 27.0, 2.0, 7.0, 1.0, ink)
+            fill(mut out, 27.0, 35.0, 2.0, 2.0, 1.0, ink)
+        },
+        _ => (),
+    }
+}
+
+/// The two eye-stalks, rooted behind the stopper. Raised by a voice; they glance at the label
+/// while analysing and blink once when the text is typed.
+priv fn stalks(mut out: Vec<Shape>, v: Vial) {
+    let scanning = v.state == VialState.Transcribing
+    let blink = if v.state == VialState.Typed {
+        std.f32.min(1.0f32, std.f32.abs(v.time - 0.23f32) / 0.085f32)
+    } else {
+        1.0f32
+    }
+    for sign in [-1.0f32, 1.0f32] {
+        let x = 221.0f32 + sign * 12.0f32 - (if scanning { 2.0f32 } else { 0.0f32 })
+        let y = 7.5f32 - v.lift * 2.8f32
+        line(mut out, 221.0f32 + sign * 6.0f32, 16.0, 221.0f32 + sign * 8.0f32, 11.0, 3.0, BLOOD_FACE)
+        line(mut out, 221.0f32 + sign * 8.0f32, 11.0, x, y, 3.0, BLOOD_FACE)
+        let r = 3.9f32 * blink + 0.45f32
+        fill(mut out, x - 4.4f32, y - r, 8.8, r * 2.0f32, std.f32.min(5.0f32, r), BLOOD_BRIGHT)
+        if blink > 0.45 {
+            let px = x - (if scanning { 1.65f32 } else { 0.35f32 })
+            let py = y + (if scanning { 1.0f32 } else { 0.1f32 })
+            fill(mut out, px - 2.0f32, py - 2.0f32, 4.0, 4.0, 2.0, BLOOD_CLOT)
+            fill(mut out, px - 1.6f32, py - 1.8f32, 1.6, 1.6, 0.8, VIAL_WHITE)
+        }
+    }
+}
+
+/// The neck ring and the ribbed stopper, in the theme's accent.
+priv fn stopper(mut out: Vec<Shape>, p: Palette) {
+    let cap = p.accent
+    fill(mut out, 198.0, 14.0, 11.0, 38.0, 3.0, p.muted)
+    fill(mut out, 199.0, 16.0, 3.0, 34.0, 1.0, mix_rgb(p.muted, p.foreground, 0.55))
+    fill(mut out, 203.0, 14.0, 5.0, 38.0, 1.0, mix_rgb(p.muted, VIAL_SHADOW, 0.6))
+    shape(mut out, 206.0, 12.0, 33.0, 42.0, 3.0, 7.0, 7.0, 3.0, cap)
+    // The two darker bands along the foot.
+    let shaded = mix_rgb(cap, VIAL_SHADOW, 0.17)
+    shape(mut out, 206.0, 40.0, 33.0, 14.0, 0.0, 0.0, 7.0, 3.0, shaded)
+    shape(mut out, 207.0, 48.0, 31.0, 6.0, 0.0, 0.0, 6.0, 3.0, mix_rgb(shaded, VIAL_SHADOW, 0.24))
+    wash(mut out, 206.0, 12.0, 5.0, 42.0, 2.0, VIAL_SHADOW, 0.23, cap)
+    fill(mut out, 205.0, 12.0, 4.0, 42.0, 2.0, cap)
+    wash(mut out, 205.0, 15.0, 4.0, 4.0, 1.0, VIAL_WHITE, 0.44, cap)
+    for i in 0..6u64 {
+        let x = 212.0f32 + i.to_f32() * 4.0f32
+        wash(mut out, x, 15.0, 2.0, 35.0, 1.0, VIAL_SHADOW, 0.28, cap)
+        wash(mut out, x + 2.0f32, 16.0, 1.0, 30.0, 0.5, VIAL_WHITE, 0.2, cap)
+    }
+    wash(mut out, 211.0, 16.0, 26.0, 4.0, 2.0, VIAL_WHITE, 0.28, cap)
+    wash(mut out, 212.0, 13.0, 22.0, 1.0, 0.5, VIAL_WHITE, 0.45, cap)
+}
+
+/// The frame's shapes, bottom first.
+pub fn vial_shapes(v: Vial, p: Palette) -> Vec<Shape> {
+    let out: Vec<Shape> = Vec.with_capacity(900)
+    glass(mut out, p)
+    if has_blood(v) {
+        blood(mut out, v)
+        if v.state == VialState.Recording && v.voiced { bubbles(mut out, v) }
+    }
+    glazing(mut out, v, p)
+    if v.state == VialState.Failed { crack(mut out, p) }
+    wash(mut out, 23.0, 16.0, 167.0, 1.0, 0.5, p.foreground, 0.7, p.selection)
+    wash(mut out, 31.0, 48.0, 149.0, 1.0, 0.5, p.foreground, 0.43, p.selection)
+    label(mut out, v, p)
+    stalks(mut out, v)
+    stopper(mut out, p)
+    out
+}

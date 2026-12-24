@@ -1,5 +1,7 @@
 # Dedicated openWakeWord Detector for Voice Activation
 
+> Superseded by ADR-0029 (Blood rewrite).
+
 Slugtale will use a dedicated openWakeWord model to detect "Hi Slugtale" in production. The model will accept mono 16 kHz audio and return a score. It will not create a transcript. The Voice Activation listen loop will keep control of microphone ownership, retries, dictation suppression, cooldown, and the final dictation trigger.
 
 The current rolling Whisper detector remains a spike. It proved the listen loop and the Dictation Lifecycle path, but it runs a full speech-to-text model every time speech enters the rolling window. Production builds must not fall back to Whisper when the wake-word model is missing or cannot run. Voice Activation will report itself unavailable instead. This rule keeps idle CPU use clear and testable.

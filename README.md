@@ -1,319 +1,180 @@
 # Slugtale
 
-Slugtale is a desktop dictation app. It records and transcribes speech on your
-computer, cleans the text, and inserts it into the app that you are using.
+Slugtale is local-only voice dictation. Hold a key, speak, release: the text is
+typed into the window you are using. Speech recognition runs on your computer.
 
-Slugtale is in active development. macOS is the only platform tested from start
-to finish on real hardware. The current macOS build uses a local developer
-certificate and is not notarized for public distribution.
+Slugtale is written in [Blood](https://github.com/anomalyco/blood), a pre-alpha
+language. It runs on **Linux, on Omarchy (Hyprland, Wayland)**. macOS is planned.
+The earlier Rust/Tauri app is on the `main` branch.
 
-## Your dictation stays on your device
+## What it does
 
-Slugtale processes speech recognition, transcript cleanup, and the "Hi
-Slugtale" wake phrase on your computer. It never sends audio, transcripts,
-prompts, confidence data, vocabulary, or context to the internet. There is no
-cloud transcription, cloud cleanup, or cloud fallback.
+- Records with PipeWire and transcribes with Parakeet TDT 0.6B v2 (English)
+  through [transcribe.cpp](https://github.com/anomalyco/transcribe.cpp), on the
+  GPU with Vulkan, or on the CPU.
+- Types the transcript into the focused window and leaves it on the clipboard.
+- Skips accidental taps, silence and recordings that are only "um" or "mm".
+- Shows a floating blood vial while you dictate, which never takes focus, and has
+  a small settings window. Both follow your Omarchy theme.
+- Puts an icon in the system tray that shows idle, recording or transcribing,
+  with a menu to start or stop dictation, open the settings, or quit.
+- Works as an Omarchy dictation backend.
 
-The whole app is not offline. Slugtale downloads model assets when you ask it
-to. It checks GitHub Releases only after you select **Check now** in Settings.
-The check does not download or install an app update. These services can see
-normal connection data, such as your IP address. Slugtale does not include
-dictation content in these requests.
+On an RTX 2070 Max-Q, an 11-second clip takes about 160-190 ms to transcribe
+with Vulkan, and about 840 ms on the CPU.
 
-Usage counts are off by default. If you turn them on, Slugtale stores only
-counts such as words, speaking time, and dictations. Turning the setting off
-deletes the stored counts. Audio and transcript text are not part of a count.
+## Requirements
 
-Diagnostic logs stay local and do not contain transcript text. Slugtale does
-not keep a dictation history or send telemetry.
+- Blood toolchain 0.0.22, and Clang.
+- A Vulkan driver.
+- wgpu-native v29, installed in `/usr/local`.
+- libdbus with its headers, for the tray icon.
+- PipeWire (`pw-record`), `wtype`, `wl-clipboard`, `libnotify` and coreutils.
+- OpenBLAS, libdbus, and the Wayland, XCB, xkbcommon, FreeType, HarfBuzz and
+  Fontconfig development files.
+- To build transcribe.cpp: CMake, Ninja, jq, `shaderc`, `vulkan-headers` and
+  `spirv-headers`.
 
-Voice activation is also off by default. If you turn it on, Slugtale keeps the
-microphone open and checks for "Hi Slugtale" on your Mac.
-
-### Voice activation model
-
-The current experimental build uses the local Whisper model for the "Hi
-Slugtale" check. This stays on your Mac, but it uses too much CPU for an
-always-on feature.
-
-The planned production version uses a small wake-word model instead. You will
-install it from **Settings > Voice Activation > Install wake-word model**.
-Slugtale will download fixed model files only after you select that action. It
-will check each file before use. After installation, wake-word detection will
-work without an internet connection.
-
-The wake-word model contains no audio from you. Slugtale will not send your
-microphone audio to the model host. The install request contains no audio,
-transcript, prompt, vocabulary, or app context.
-
-The install button and the small model are not implemented yet. Voice
-activation remains experimental until the model passes local privacy, false
-activation, CPU, and memory tests. See
-[ADR-0027](docs/adr/0027-dedicated-openwakeword-detector-for-voice-activation.md)
-for the accepted design.
-
-See [SECURITY.md](SECURITY.md) for the full data-handling policy.
-
-## Features
-
-- Local English transcription with Whisper `base.en`. macOS builds use Metal
-  acceleration.
-- Optional local Parakeet, Phonon-2, and Apple SpeechTranscriber engines.
-- An optional second local engine when the first result looks uncertain.
-- A configurable hotkey with toggle and hold modes.
-- Experimental voice activation on macOS. Say "Hi Slugtale" to start
-  dictation without the hotkey.
-- A floating dictation bar with audio level, recording, transcribing, stop, and
-  cancel states.
-- Bar position, display, and accent colour settings.
-- Direct text insertion on macOS, with a clipboard copy if insertion fails.
-- Local transcript cleanup that can remove safe hesitation words and use pauses
-  to add line breaks.
-- Automatic insertion after a silence period during a long dictation. The
-  default is five seconds, and recording continues after the insertion.
-- Optional local usage counts and typing-time estimates. This setting is off by
-  default.
-- Launch at login, local diagnostic logs, and manual app update checks.
-
-## Platform status
-
-macOS is the primary platform and the only one tested from start to finish on
-real hardware.
-
-Windows and Linux X11 adapters exist for permissions, focus, text insertion,
-clipboard recovery, notifications, and sound. CI builds and tests the app on
-Ubuntu, Windows, and macOS. Windows and Linux still need tests on real machines,
-so do not treat them as supported releases. Linux Wayland support is not
-complete. Experimental voice activation also needs a full test with a real
-microphone.
-
-## Build and run on macOS
-
-You need:
-
-- macOS with the Xcode Command Line Tools.
-- Node.js and npm.
-- Rust and Cargo.
-- A local code-signing certificate.
-
-Install the Xcode Command Line Tools:
+On Arch, apart from Blood, wgpu-native and your GPU's Vulkan driver:
 
 ```sh
-xcode-select --install
+sudo pacman -S --needed clang cmake ninja jq shaderc vulkan-headers spirv-headers \
+  vulkan-icd-loader openblas dbus wayland libxcb libxkbcommon freetype2 harfbuzz \
+  fontconfig pipewire wtype wl-clipboard libnotify
 ```
 
-Install Rust from [rustup.rs](https://rustup.rs/) if `cargo --version` does not
-work.
-
-Clone the repository and install the JavaScript dependencies:
+Install Blood with its installer (read the script before you run it):
 
 ```sh
-git clone https://github.com/djfbryant/slugtale.git
-cd slugtale
-npm install
+curl -fsSL -o install.sh https://raw.githubusercontent.com/anomalyco/blood/dev/tools/install/install.sh
+sh install.sh                     # installs to ~/.blood
+export PATH="$HOME/.blood/bin:$PATH"
 ```
 
-### Create the local certificate
-
-The build scripts use a stable certificate so macOS can keep Slugtale's privacy
-permissions after a rebuild.
-
-1. Open Keychain Access.
-2. Select **Keychain Access > Certificate Assistant > Create a Certificate**.
-3. Enter `Slugtale Dev` as the name.
-4. Set **Identity Type** to **Self Signed Root**.
-5. Set **Certificate Type** to **Code Signing**.
-6. Create the certificate in the login keychain.
-
-To use another certificate, set `SLUGTALE_SIGN_IDENTITY` to its exact name.
-
-### Install the app
-
-Run:
+Install wgpu-native, from the repository root or any scratch directory:
 
 ```sh
-npm run macos:install
+curl -fsSLO https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip
+unzip wgpu-linux-x86_64-release.zip -d wgpu-native
+sudo cp -r wgpu-native/include/webgpu /usr/local/include/
+sudo cp wgpu-native/lib/libwgpu_native.so wgpu-native/lib/libwgpu_native.a /usr/local/lib/
 ```
 
-This command builds, signs, verifies, installs, and opens
-`/Applications/Slugtale.app`. It replaces an older copy at the same path.
-Reusing the same bundle identifier and signing certificate keeps the app's
-settings and macOS privacy grants.
+## Build
 
-Slugtale does not open a Dock window. Select its icon in the macOS menu bar,
-then select **Settings...**.
-
-### Finish the first setup
-
-1. Grant Slugtale access under **System Settings > Privacy & Security >
-   Microphone**.
-2. Grant Slugtale access under **System Settings > Privacy & Security >
-   Accessibility**.
-3. Open Slugtale Settings and download the local `base.en` model.
-4. Choose a hotkey and an activation mode.
-
-The top of the Settings sidebar shows when Slugtale is ready to dictate. A
-section with a problem shows a warning and a count in the sidebar.
-
-If macOS does not show a new permission request, reset the installed app's
-Microphone and Accessibility grants:
+Build transcribe.cpp once. `native/setup.sh` looks for it in
+`~/src/transcribe.cpp`; set `TRANSCRIBE_CPP` to use another directory.
 
 ```sh
-npm run macos:reauthorize
+git clone https://github.com/anomalyco/transcribe.cpp ~/src/transcribe.cpp
+cd ~/src/transcribe.cpp
+git checkout 5700f127e38dd53c4735ea23ef743b4b538eacd4
+cmake -S . -B build-vulkan -G Ninja -DCMAKE_BUILD_TYPE=Release -DTRANSCRIBE_VULKAN=ON
+cmake --build build-vulkan
 ```
 
-### Run a development build
-
-Run:
+Then, in the Slugtale repository:
 
 ```sh
-npm run dev
+native/setup.sh vulkan
+BLOOD_CC=$PWD/tools/ui-cc blood build slugtale.main -o ./slugtale
 ```
 
-This command builds, signs, verifies, and opens a debug app inside the
-repository. macOS treats the debug app and `/Applications/Slugtale.app` as two
-different apps. Grant Microphone and Accessibility access to each copy that you
-use.
+The first build fetches Blood packages from GitHub.
 
-To build the release app without installing it, run:
+## Test
 
 ```sh
-npm run macos:install -- --build-only
+BLOOD_CC=$PWD/tools/ui-cc blood test
 ```
 
-## Use dictation
+The tests need no model, microphone or desktop. They rewrite the rendered images
+in `docs/blood-rewrite/m3/`.
 
-1. Put the cursor in a text field in another app.
-2. Press the configured hotkey.
-3. Speak while the dictation bar is visible.
-4. Stop dictation with the hotkey or the stop button.
-5. Wait while Slugtale transcribes and inserts the text.
+## Install
 
-In toggle mode, press the hotkey once to start and again to stop. In hold mode,
-hold the hotkey while you speak and release it to stop. Press Escape or select
-the cancel button to discard speech that Slugtale has not inserted.
-
-During a long dictation, the silence timer ends the current part. The default is
-five seconds. You can change it under **Settings > Transcription > Insert after
-quiet**, between 2 and 10 seconds. A change applies to your next dictation; a
-dictation already running keeps the length it started with. Slugtale transcribes
-and inserts that part while the microphone stays on. New speech starts the next
-part. Escape does not remove text that Slugtale already inserted.
-
-## Choose transcript cleanup
-
-Select a cleanup mode under **Settings > Text & cleanup > Transcript cleanup**:
-
-- **Basic** fixes spacing and the first letter.
-- **Clean dictation** also removes safe hesitation words such as "um", "uh",
-  and "erm". It keeps words such as "like" because removing them can change the
-  meaning.
-- **Pause breaks** includes Clean dictation. It can put short phrases on new
-  lines after a clear pause. Normal sentences stay on one line.
-
-For example, say "shopping list", pause, then say "milk and bread". Pause
-breaks can insert:
-
-```text
-Shopping list
-milk and bread
-```
-
-Pause breaks need timing data from the selected transcription engine. If the
-engine has no timing data, Slugtale still removes the safe hesitation words but
-does not add line breaks. Select **Basic** to turn the extra cleanup off.
-
-## Add optional transcription engines
-
-The `dev`, `build`, and `macos:install` scripts include Whisper. Parakeet and
-Apple SpeechTranscriber are optional because they add native build tools and
-model assets.
-
-Set `SLUGTALE_ENGINE_FEATURES` to the extra Cargo features before you run a
-launcher:
+The binary:
 
 ```sh
-SLUGTALE_ENGINE_FEATURES=apple-speech-runtime,local-parakeet-runtime \
-  npm run macos:install
+install -Dm755 slugtale ~/.local/bin/slugtale
 ```
 
-| Cargo feature | Engine | Requirement |
-| --- | --- | --- |
-| `apple-speech-runtime` | Apple SpeechTranscriber | macOS 26 or later |
-| `local-parakeet-runtime` | Parakeet TDT v2 and Phonon-2 on CPU | Model assets installed from Settings |
-| `local-parakeet-runtime-coreml` | Parakeet TDT v2 and Phonon-2 with Core ML | macOS and the same model assets |
-
-Settings shows an unavailable engine when the build does not include its Cargo
-feature. The second-opinion setting needs two available local engines.
-
-## Development
-
-Track work in [GitHub Issues](https://github.com/djfbryant/slugtale/issues).
-The [issue migration map](docs/issue-migration.md) links earlier task IDs to their GitHub issues.
-For desktop checks, use the shared [verification skill](.agents/skills/verify-slugtale/SKILL.md).
-The skill's native UI proof is still blocked; see its validation record.
-
-The main commands are:
+The model (about 730 MB). Slugtale checks its size and SHA-256 before loading it:
 
 ```sh
-npm run dev                 # Run the signed development app
-npm run build               # Build a release app
-npm test                    # Run frontend and Rust tests
-npm run test:rust           # Run Rust library tests
-npm run test:whisper-build  # Compile the Whisper runtime
+mkdir -p ~/.local/share/slugtale/models
+curl -fL -o ~/.local/share/slugtale/models/parakeet-tdt-0.6b-v2-Q8_0.gguf \
+  https://huggingface.co/handy-computer/parakeet-tdt-0.6b-v2-gguf/resolve/main/parakeet-tdt-0.6b-v2-Q8_0.gguf
 ```
 
-The npm scripts find Cargo on `PATH`, then at `$HOME/.cargo/bin/cargo`. If Cargo
-is elsewhere, set `CARGO` to its full path.
-
-Run `npm test` before you open a pull request or share a branch.
-
-## Troubleshooting
-
-### The signing certificate is missing
-
-Create the `Slugtale Dev` certificate as described above. To use another
-certificate, run:
+The service, icon and desktop entry:
 
 ```sh
-SLUGTALE_SIGN_IDENTITY="Your Code Signing Identity" npm run dev
+install -Dm644 contrib/slugtale.service ~/.config/systemd/user/slugtale.service
+install -Dm644 assets/slugtale.svg ~/.local/share/icons/hicolor/scalable/apps/slugtale.svg
+install -Dm644 assets/slugtale-recording.svg ~/.local/share/icons/hicolor/scalable/apps/slugtale-recording.svg
+install -Dm644 assets/slugtale-transcribing.svg ~/.local/share/icons/hicolor/scalable/apps/slugtale-transcribing.svg
+install -Dm644 assets/slugtale-128.png ~/.local/share/icons/hicolor/128x128/apps/slugtale.png
+install -Dm644 assets/slugtale-32.png ~/.local/share/icons/hicolor/32x32/apps/slugtale.png
+install -Dm644 contrib/slugtale.desktop ~/.local/share/applications/slugtale.desktop
+systemctl --user daemon-reload
 ```
 
-### The app opens without a window
-
-Select the Slugtale icon in the macOS menu bar, then select **Settings...**.
-
-### Update a source build or fork
-
-**Check now** can open the Slugtale release page. Slugtale does not replace the
-installed app. Another build can have a different signing identity. macOS can
-then ask for Microphone and Accessibility access again.
-
-For a source build or fork, pull the new source. Install it with the same
-`SLUGTALE_SIGN_IDENTITY` that you used for the current app:
+The Omarchy dictation backend:
 
 ```sh
-SLUGTALE_SIGN_IDENTITY="Your Code Signing Identity" npm run macos:install
+install -Dm755 contrib/omarchy/omarchy-dictation-slugtale ~/.local/bin/omarchy-dictation-slugtale
+install -Dm755 contrib/omarchy/omarchy-install-dictation-slugtale ~/.local/bin/omarchy-install-dictation-slugtale
 ```
 
-Keep that identity the same for each install. This helps macOS keep the current
-privacy grants.
+Add the entry in `contrib/omarchy/menu-entry.jsonc` inside the braces of
+`~/.config/omarchy/extensions/omarchy-menu.jsonc`. Then choose **Slugtale** under
+**Setup > Defaults > Dictation**. This enables and starts `slugtale.service`.
 
-### Dictation copies text instead of inserting it
+Without the Omarchy backend, start the service yourself with
+`systemctl --user enable --now slugtale.service`, and bind keys as in
+[contrib/hyprland.lua](contrib/hyprland.lua) or
+[contrib/hyprland.conf](contrib/hyprland.conf) (both use F9).
 
-Grant Accessibility access to the copy of Slugtale that is running. Slugtale
-copies the transcript when direct insertion fails so you can paste it yourself.
+## Use
 
-### The hotkey does not start dictation
+Slugtale follows Omarchy's dictation keys. For hold-to-talk on <kbd>Ctrl</kbd> +
+<kbd>`</kbd> and toggle on <kbd>Alt</kbd> + <kbd>`</kbd>, add these to
+`~/.config/hypr/bindings.lua`:
 
-Open Settings and fix each section that shows a warning in the sidebar. If
-another app uses the same shortcut, record a different hotkey.
+```lua
+o.bind_hold("CTRL + grave", "Start dictation (push-to-talk)", "omarchy-dictation start", "Stop dictation (push-to-talk)", "omarchy-dictation stop")
+o.bind("ALT + GRAVE", "Toggle dictation", "omarchy-dictation toggle")
+```
 
-### The model download fails
+To float the settings window, add the `o.window` line from
+`contrib/hyprland.lua`.
 
-Check the network connection and start the download again from Settings.
-Slugtale replaces an incomplete download when you retry.
+| Command | Does |
+| --- | --- |
+| `slugtale start`, `stop`, `toggle` | Control recording |
+| `slugtale status` | Print `idle`, `recording` or `transcribing` |
+| `slugtale settings` | Open the settings window |
+| `slugtale reload-theme` | Read the Omarchy theme again |
+| `slugtale daemon` | Run the daemon (`--no-ui`, `--no-tray`, `--dry-run`, `--model PATH`, `--audio-file WAV`) |
+| `slugtale transcribe FILE` | Transcribe a WAV file (`--model PATH`) |
+
+A recording stops by itself after five minutes. Logs:
+`journalctl --user -u slugtale`.
+
+## Privacy
+
+Audio and transcripts never leave your computer. There is no cloud path and no
+telemetry. Note that each transcript stays on the clipboard and is written to the
+daemon's log (your user journal). See [SECURITY.md](SECURITY.md).
+
+## Project
+
+Work is tracked in [GitHub Issues](https://github.com/djfbryant/slugtale/issues),
+under epic [#170](https://github.com/djfbryant/slugtale/issues/170). Decisions are
+in [docs/adr/](docs/adr/), starting with
+[ADR-0029](docs/adr/0029-rewrite-in-blood.md) for the rewrite.
 
 ## License
 
-Slugtale is available under the [MIT License](LICENSE).
+[MIT](LICENSE). See [THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md).

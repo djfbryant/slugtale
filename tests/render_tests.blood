@@ -1,0 +1,129 @@
+/// Draws both windows offscreen on the GPU and saves them as PNGs for a person to look at. Without
+/// a Vulkan device there is nothing to draw with, and these pass without doing anything.
+namespace slugtale
+
+/// Relative to the package folder, where `blood test` runs.
+priv const RENDER_DIR: str = "docs/blood-rewrite/m3"
+priv const AT: u64 = 5_000_000_000
+
+/// longwave, as in the user's colors.toml.
+priv fn longwave() -> Palette {
+    parse_theme("background = \"#07141b\"\nlighter_background = \"#10242b\"\nforeground = \"#ebf4ee\"\ndark_foreground = \"#a4bebb\"\naccent = \"#ff6745\"\nmuted = \"#416068\"\nred = \"#ff6847\"\ngreen = \"#84f3b4\"\nselection = \"#345361\"\n")
+}
+
+priv fn model(palette: Palette) -> UiModel {
+    UiModel.new(palette, ModelInfo { file: parakeet_spec().file_name.clone(), bytes: parakeet_spec().len, backend: "vulkan" })
+}
+
+/// A vial held at one instant, so it can be set beside the mockup drawn with the same numbers.
+priv fn held(palette: Palette, phase: BarPhase, now_ns: u64, fill: f32, speed: f32, lift: f32) -> UiModel {
+    let m = model(palette)
+    m.bar.phase = phase
+    m.bar.now_ns = now_ns
+    m.bar.fill = fill
+    m.bar.speed = speed
+    m.bar.lift = lift
+    m.bar.voiced_until_ns = if phase is .Recording { now_ns + 1 } else { 0 }
+    m
+}
+
+priv fn outcome(palette: Palette, kind: Outcome, fill: f32) -> UiModel {
+    held(palette, .Flash { outcome: kind, since_ns: AT }, AT + 900_000_000, fill, 0.0, 0.0)
+}
+
+priv fn settings(palette: Palette) -> UiModel {
+    let m = model(palette)
+    m.event(.Transcript { text: "And so, my fellow Americans, ask not what your country can do for you, ask what you can do for your country." }, AT)
+    m.open_settings()
+    m
+}
+
+priv fn declare_one(window: WindowKey, m: UiModel, mut sh: ui.app.Shell<WindowKey, UiMsg>) {
+    match window {
+        .Bar { .. } => sh.window_with(window, "Slugtale bar", ui.app.WindowSpec { kind: .OverlayHud { size: ui.app.Size.new(BAR_W, BAR_H) } }),
+        .Settings { .. } => sh.window(window, "Slugtale", SETTINGS_W, SETTINGS_H),
+    }
+}
+
+/// The bar is transparent; the renders put the mockup's stage, the theme background, behind it.
+priv fn draw_shot(window: WindowKey, m: UiModel, mut v: ui.View<UiMsg>) {
+    if window is .Settings { .. } {
+        draw_window(window, m, mut v)
+        return
+    }
+    let stage = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(m.palette.background, 1.0)) })
+    v.col("stage", ui.Box { w: .Fixed(BAR_W), h: .Fixed(BAR_H), style: stage }) { mut v => draw_bar(m, mut v) }
+}
+
+/// Draws `window` once for each model and writes `name`.png for each, opening the GPU once.
+/// The bar's labels are set in `font`. True when all were written, or when there is no GPU here.
+priv fn render(window: WindowKey, move shots: Vec<(str, UiModel)>, font: str = "") -> bool needs { ui.WindowHost } {
+    let r = ui.app.Runner.open_headless<WindowKey, UiMsg>()
+    defer r.close()
+    r.set_quit_policy(.Explicit)
+    let all = true
+    let logo = ui.ImageId.none()
+    for shot in move shots {
+        let (name, model) = move shot
+        let shown = move model
+        shown.logo = logo
+        let saved = false
+        for pass in 0..2u64 {
+            r.invalidate(window)
+            let _ = r.next(
+                mut shown,
+                |state, mut sh| declare_one(window, state, mut sh),
+                |key, state, mut v| draw_shot(key, state, mut v),
+                |mut _state, move _message, mut _cmds| {},
+            )
+            if !r.is_open(window) { return true }
+            if pass == 0 && logo.is_none() {
+                r.with_window(window) { mut sh => shown.logo = upload_logo(mut sh) }
+                logo = shown.logo
+            }
+            if pass == 0 && window is .Bar { .. } {
+                r.with_window(window) { mut sh => shown.bar_face = register_label_font(mut sh, font) }
+            }
+        }
+        let path = "$RENDER_DIR/$name.png"
+        r.with_window(window) { mut sh => saved = sh.screenshot(path) }
+        if !saved { all = false }
+    }
+    all
+}
+
+priv fn bar_shots(theme: str, p: Palette) -> Vec<(str, UiModel)> {
+    let shots: Vec<(str, UiModel)> = []
+    shots.push(("vial-recording-$theme", held(p, .Recording { since_ns: AT }, AT + 7_000_000_000, 19.0, 40.0, 1.0)))
+    shots.push(("vial-transcribing-$theme", held(p, .Transcribing { since_ns: AT }, AT + 300_000_000, 15.0, 0.0, 0.0)))
+    shots.push(("vial-typed-$theme", outcome(p, .Typed, 32.0)))
+    shots.push(("vial-skipped-$theme", outcome(p, .Skipped, 0.0)))
+    shots.push(("vial-failed-$theme", outcome(p, .Failed, 0.0)))
+    shots
+}
+
+priv fn settings_shots(theme: str, p: Palette) -> Vec<(str, UiModel)> {
+    let shots: Vec<(str, UiModel)> = []
+    shots.push(("settings-$theme", settings(p)))
+    shots
+}
+
+test "renders the bar in the longwave palette" {
+    provide { ui.WindowHost, std.sys.SystemProcess } {
+        assert render(.Bar { generation: 0 }, bar_shots("longwave", longwave()), bold_mono_font())
+    }
+}
+
+test "renders the bar in the blood palette" {
+    provide { ui.WindowHost, std.sys.SystemProcess } {
+        assert render(.Bar { generation: 0 }, bar_shots("blood", Palette.blood()), bold_mono_font())
+    }
+}
+
+test "renders the settings window in the longwave palette" {
+    provide { ui.WindowHost } { assert render(.Settings { generation: 0 }, settings_shots("longwave", longwave())) }
+}
+
+test "renders the settings window in the blood palette" {
+    provide { ui.WindowHost } { assert render(.Settings { generation: 0 }, settings_shots("blood", Palette.blood())) }
+}

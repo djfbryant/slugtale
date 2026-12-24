@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Slugtale
+Comment=Local dictation
+Exec=slugtale settings
+Icon=slugtale
+Terminal=false
+Categories=Utility;Audio;
+StartupWMClass=slugtale

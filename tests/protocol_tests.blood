@@ -1,0 +1,40 @@
+namespace slugtale
+
+test "each command parses from its wire form, with or without the newline" {
+    let commands: Vec<Command> = [.Start, .Stop, .Toggle, .Status]
+    for command in commands {
+        assert parse_command("${command.wire()}\n") == .Some(command)
+        assert parse_command(command.wire()) == .Some(command)
+    }
+}
+
+test "anything else is not a command" {
+    assert parse_command("") == .None
+    assert parse_command("START") == .None
+    assert parse_command("start now") == .None
+}
+
+test "replies format as one line" {
+    assert Reply.Accepted { state: .Recording }.line() == "ok recording"
+    assert Reply.Accepted { state: .Transcribing }.line() == "ok transcribing"
+    assert Reply.Ignored { reason: "not recording" }.line() == "ignored: not recording"
+    assert Reply.Status { state: .Idle }.line() == "idle"
+    assert Reply.Refused { reason: "unknown command" }.line() == "error: unknown command"
+}
+
+test "only refusals and empty replies are client errors" {
+    assert is_error_reply("error: unknown command")
+    assert is_error_reply("")
+    assert !is_error_reply("ignored: not recording")
+    assert !is_error_reply("idle")
+}
+
+test "the socket lives in XDG_RUNTIME_DIR, which must be set" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("XDG_RUNTIME_DIR", "/run/user/7")
+        assert socket_path()? == "/run/user/7/slugtale.sock"
+        std.sys.Env.TestControl.set("XDG_RUNTIME_DIR", "")
+        let refused = try { let _ = socket_path()?; false } catch { DaemonError { .. } => true }
+        assert refused
+    }
+}

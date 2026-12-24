@@ -1,0 +1,34 @@
+/// WAV input: any PCM or float WAV in, 16 kHz mono f32 out.
+namespace slugtale
+
+pub const SAMPLE_RATE: u32 = 16000
+
+@derive(std.Eq, std.Show)
+pub struct WavError { reason: str }
+
+pub fn decode_wav_16k(data: [u8]) -> Vec<f32> fails { WavError } {
+    let clip = try { audio.decode_wav_mono(data)? } catch {
+        e => fail WavError { reason: "$e" },
+    }
+    if clip.samples.len() == 0 {
+        fail WavError { reason: "the file holds no audio" }
+    }
+    if clip.sample_rate == SAMPLE_RATE {
+        return clip.samples.clone()
+    }
+    resample_to_16k(clip.samples.view_of(), clip.sample_rate)?
+}
+
+priv fn resample_to_16k(input: [f32], rate: u32) -> Vec<f32> fails { WavError } {
+    let resampler = audio.MonoResampler.new(rate, SAMPLE_RATE)
+    if !resampler.is_active() {
+        fail WavError { reason: "cannot resample from $rate Hz" }
+    }
+    // One spare slot beyond the exact ratio so rounding never cuts the tail short.
+    let capacity = input.len() * SAMPLE_RATE.to_u64() / rate.to_u64() + 2
+    let out: Vec<f32> = Vec.filled(capacity, 0.0f32)
+    let done = resampler.process(input, mut out.items.slice_mut(0, capacity))
+    let tail = resampler.flush(mut out.items.slice_mut(done.written, capacity))
+    out.truncate(done.written + tail)
+    out
+}

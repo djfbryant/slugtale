@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Slugtale dictation bar: blood vial</title>
+<style>
+  .wrap { font-family: var(--font-sans, system-ui, sans-serif); color: var(--foreground, #eee); }
+  .controls { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 12px; font-size: 13px; }
+  .controls .grp { display: flex; gap: 4px; margin-right: 10px; align-items: center; }
+  .controls button { font: inherit; font-size: 12px; padding: 4px 9px; border-radius: 6px; cursor: pointer;
+    border: 1px solid var(--border, #444); background: var(--secondary, #222); color: var(--foreground, #eee); }
+  .controls button.on { background: var(--primary, #d4142c); color: var(--primary-foreground, #fff); border-color: transparent; }
+  .controls .lbl { color: var(--muted-foreground, #999); margin-right: 2px; }
+  .stage { border-radius: var(--radius, 10px); padding: 16px; position: relative; overflow: hidden; margin-bottom: 12px; }
+  .stage .cap-l { position: absolute; top: 8px; left: 12px; font: 11px var(--font-mono, monospace); color: #cfd8dc; opacity: .7; }
+  .live { display: flex; flex-direction: column; align-items: center; gap: 12px; padding-top: 14px; }
+  .z3 { zoom: 2.6; } .z1 { zoom: 1; } .z15 { zoom: 1.35; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 10px; }
+  .cell { display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 10px 0 6px; }
+  .cell .nm { font: 11px var(--font-mono, monospace); color: #cfd8dc; opacity: .75; }
+  .note { font-size: 12.5px; color: var(--muted-foreground, #aaa); margin: 4px 0 0; line-height: 1.45; }
+
+  /* ---- the vial (1x geometry, 248 x 56) ---- */
+  .vial { position: relative; width: 248px; height: 56px; transition: opacity 140ms ease, transform 220ms cubic-bezier(.3,1.4,.5,1); }
+  .vial.hidden { opacity: 0; transform: translateY(6px); }
+  .a { position: absolute; }
+  .tube { left: 8px; top: 16px; width: 192px; height: 32px; box-sizing: border-box; overflow: hidden;
+    border-radius: 16px 3px 3px 16px; border: 1.5px solid var(--glass); }
+  .glassfill { inset: 0; background: var(--bg); opacity: .72; }
+  .liquid { left: 0; right: 0; bottom: 0; }
+  .liquid .main { inset: 0; background: #a50d22; }
+  .liquid .deep { left: 0; right: 0; bottom: 0; height: 42%; background: #6e0614; }
+  .men { left: 0; }
+  .band { top: -4px; bottom: -4px; width: 22px; background: #ffd6db; opacity: 0; transform: skewX(-22deg); }
+  .hl { left: 20px; top: 3px; width: 160px; height: 3px; border-radius: 2px; background: #fff; opacity: .16; }
+  .tick { width: 1px; background: var(--fg); opacity: .38; top: 0; }
+  .label { left: 14px; top: 6px; width: 76px; height: 18px; border-radius: 3px; background: #ece6da;
+    box-shadow: 0 0 0 1px rgba(0,0,0,.25); display: flex; align-items: center; justify-content: center; gap: 4px;
+    font: 700 8.5px/1 var(--font-mono, ui-monospace, monospace); letter-spacing: .4px; color: #3a1a1e; white-space: nowrap; }
+  .label .dot { width: 5px; height: 5px; border-radius: 3px; background: #d4142c; }
+  .label.failed { color: #c0101f; }
+  .bub { border-radius: 50%; background: #ff7a88; }
+  .crack { left: 120px; top: 2px; opacity: 0; transition: opacity 80ms; }
+  .capb { left: 199px; top: 12px; width: 30px; height: 40px; border-radius: 4px 9px 9px 4px; background: var(--cap); overflow: hidden; }
+  .capb .r { top: 6px; width: 2px; height: 28px; background: #000; opacity: .22; border-radius: 1px; }
+  .capb .sh { left: 3px; top: 3px; width: 22px; height: 3px; border-radius: 2px; background: #fff; opacity: .22; }
+  .neck { left: 196px; top: 14px; width: 5px; height: 36px; border-radius: 2px; background: var(--cap); filter: brightness(.7); }
+  .stalks { left: 196px; top: -2px; overflow: visible; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="controls">
+    <div class="grp"><span class="lbl">Theme</span>
+      <button data-theme="longwave" class="on">Longwave</button><button data-theme="blood">Blood</button></div>
+    <div class="grp"><span class="lbl">Live</span>
+      <button data-pin="loop" class="on">Loop</button><button data-pin="recording">Recording</button>
+      <button data-pin="transcribing">Transcribing</button><button data-pin="typed">Typed</button>
+      <button data-pin="skipped">Skipped</button><button data-pin="failed">Failed</button></div>
+  </div>
+
+  <div class="stage" id="liveStage"><div class="cap-l" id="liveState">recording</div>
+    <div class="live"><div class="z3" id="liveBig"></div><div class="z1" id="liveSmall"></div>
+      <div class="cell nm" style="padding:0">248 × 56 px · shown at 2.6× and actual size</div></div>
+  </div>
+
+  <div class="stage" id="gridStage"><div class="grid" id="grid"></div></div>
+  <p class="note">The blood stays blood-red in every theme; the cap takes the theme accent, and the glass, marks and text take the theme’s border and foreground. The label is always off-white paper so the status reads on any background.</p>
+</div>
+
+<script>
+const THEMES = {
+  longwave: { bg:'#07141b', fg:'#ebf4ee', glass:'#5d8590', cap:'#ff6745',
+              desk:'radial-gradient(120% 140% at 30% 20%, #17323b 0%, #0a1a21 55%, #040e13 100%)' },
+  blood:    { bg:'#0d0406', fg:'#f3e6e8', glass:'#7a4a52', cap:'#2a0b11',
+              desk:'radial-gradient(120% 140% at 30% 20%, #3a0d16 0%, #1a0609 55%, #080203 100%)' },
+};
+const CRIMSON = '#d4142c', CRIMSON_HI = '#ff3b4e';
+
+/* simulated speech, a level every 30 ms */
+let smooth = 0, sustained = 0;
+function speech(t) {
+  const words = Math.sin(t * 0.9) > -0.55 ? 1 : 0.06;
+  const syll = Math.max(0, Math.sin(t * 7.3) * 0.6 + Math.sin(t * 3.1 + 1) * 0.4);
+  const n = (Math.sin(t * 53.1) * Math.sin(t * 31.7)) * 0.12;
+  return Math.min(1, Math.max(0, (0.25 + syll * 0.8 + n) * words));
+}
+const REC = 4.2, TRANS = 1.0, DONE = 0.8, GAP = 0.7, CYCLE = REC + TRANS + DONE + GAP;
+const OUTCOMES = ['typed', 'skipped', 'failed'];
+let livePin = 'loop', theme = 'longwave';
+function phaseFor(pin, now) {
+  if (pin === 'recording') return { st: 'recording', p: now % 60 };
+  if (pin === 'transcribing') return { st: 'transcribing', p: now % 60 };
+  if (pin !== 'loop') return { st: 'done', p: 0.35, outcome: pin, frozen: true };
+  const k = Math.floor(now / CYCLE), t = now % CYCLE, outcome = OUTCOMES[k % 3];
+  if (t < REC) return { st: 'recording', p: t, outcome };
+  if (t < REC + TRANS) return { st: 'transcribing', p: t - REC, outcome };
+  if (t < REC + TRANS + DONE) return { st: 'done', p: t - REC - TRANS, outcome };
+  return { st: 'hidden', p: 0, outcome };
+}
+
+function makeVial(host) {
+  const ticks = Array.from({length: 7}, (_, i) => { const x = 102 + i * 13.5, major = i % 3 === 0;
+    return `<div class="a tick" style="left:${x}px;height:${major ? 7 : 4}px"></div>`; }).join('');
+  host.innerHTML = `<div class="vial">
+    <div class="a tube">
+      <div class="a glassfill"></div>
+      <div class="a liquid"><div class="a main"></div><div class="a deep"></div></div>
+      <svg class="a men" width="189" height="8"><path class="mf" fill="#a50d22"/><path class="ms" fill="none" stroke="#e0283c" stroke-width="1.3"/></svg>
+      <div class="a bubs"></div>
+      <div class="a band"></div>
+      ${ticks}
+      <div class="a hl"></div>
+      <svg class="a crack" width="40" height="28"><path d="M6 1 L12 9 L8 14 L16 20 L13 27" fill="none" stroke="#fff" stroke-opacity=".75" stroke-width="1"/><path d="M12 9 L20 7" fill="none" stroke="#fff" stroke-opacity=".6" stroke-width=".8"/></svg>
+      <div class="a label"><span class="dot"></span><span class="tx"></span></div>
+    </div>
+    <div class="a neck"></div>
+    <div class="a capb"><div class="a sh"></div>${[7,13,19].map(x => `<div class="a r" style="left:${x}px"></div>`).join('')}</div>
+    <svg class="a stalks" width="40" height="20" viewBox="0 0 40 20">
+      <g class="st" style="transition: transform 200ms cubic-bezier(.3,1.3,.5,1)">
+        <path d="M13 16 C12 11 10 8 7 5" fill="none" stroke="${CRIMSON}" stroke-width="2.2" stroke-linecap="round"/>
+        <path d="M23 16 C24 11 26 8 29 5" fill="none" stroke="${CRIMSON}" stroke-width="2.2" stroke-linecap="round"/>
+        <g class="eyes" style="transform-origin: 18px 5px; transition: transform 60ms">
+          <circle cx="6.5" cy="4.5" r="3.6" fill="${CRIMSON_HI}"/><circle cx="29.5" cy="4.5" r="3.6" fill="${CRIMSON_HI}"/>
+          <circle cx="7.6" cy="3.4" r="1.2" fill="#ffd6db"/><circle cx="30.6" cy="3.4" r="1.2" fill="#ffd6db"/></g>
+      </g></svg>
+  </div>`;
+  const q = s => host.querySelector(s);
+  return { root: q('.vial'), liquid: q('.liquid'), men: q('.men'), mf: q('.mf'), ms: q('.ms'), bubs: q('.bubs'),
+    band: q('.band'), crack: q('.crack'), label: q('.label'), tx: q('.label .tx'), dot: q('.label .dot'),
+    st: q('.st'), eyes: q('.eyes'), H: 0, bubbles: [], lastBub: 0 };
+}
+
+const LABEL = { typed: '✓ TYPED', skipped: '— NO SPEECH', failed: '! FAILED' };
+function updateVial(v, ph, now, dt) {
+  const rec = ph.st === 'recording', tr = ph.st === 'transcribing', done = ph.st === 'done';
+  v.root.classList.toggle('hidden', ph.st === 'hidden');
+  // target blood height inside the 29 px interior
+  let target = 0;
+  if (rec) target = 5 + 22 * smooth;
+  else if (tr) target = 14;
+  else if (done) target = ph.outcome === 'typed' ? 29 : (ph.frozen ? 1.5 : Math.max(0, 14 - ph.p * 80));
+  if (ph.frozen) v.H = target; else v.H += (target - v.H) * Math.min(1, dt * (target > v.H ? 16 : 7));
+  v.liquid.style.height = v.H + 'px';
+  // meniscus: a filled wave whose bottom overlaps the liquid top
+  const amp = rec ? 0.4 + 1.6 * smooth : tr ? 0.25 : 0;
+  let top = 'M0 4';
+  for (let x = 0; x <= 189; x += 5) top += ` L${x} ${4 + amp * Math.sin(x / 13 + now * 6) + amp * 0.5 * Math.sin(x / 6 - now * 4.3)}`;
+  v.mf.setAttribute('d', top + ' L189 8 L0 8 Z'); v.ms.setAttribute('d', top);
+  v.men.style.top = (29 - v.H - 4) + 'px'; v.men.style.opacity = v.H > 0.8 && v.H < 28.5 ? 1 : 0;
+  // bubbles while voiced
+  if (rec && smooth > 0.08 && now - v.lastBub > 0.09 && v.H > 6) {
+    v.lastBub = now; const el = document.createElement('div'); el.className = 'a bub';
+    const r = 0.8 + Math.random() * 1.4; el.style.width = el.style.height = (2 * r) + 'px'; v.bubs.appendChild(el);
+    v.bubbles.push({ el, x: 92 + Math.random() * 90, y: 27, r, s: 14 + Math.random() * 16, wob: Math.random() * 6 });
+  }
+  const surface = 29 - v.H + 1;
+  v.bubbles = v.bubbles.filter(b => { b.y -= b.s * dt; if (b.y < surface || !rec) { b.el.remove(); return false; }
+    b.el.style.left = (b.x + Math.sin(now * 5 + b.wob) * 0.8) + 'px'; b.el.style.top = (b.y - b.r) + 'px';
+    b.el.style.opacity = .55; return true; });
+  // centrifuge sweep while transcribing
+  v.band.style.opacity = tr ? 0.16 : 0;
+  v.band.style.left = (-30 + ((ph.p % 0.6) / 0.6) * 240) + 'px';
+  // label
+  v.label.classList.toggle('failed', done && ph.outcome === 'failed');
+  v.dot.style.display = rec ? 'block' : 'none';
+  v.dot.style.opacity = rec ? (Math.floor(now * 2) % 2 ? 1 : 0.35) : 0;
+  v.tx.textContent = rec ? '0:0' + Math.min(9, Math.floor(ph.p + 2)) : tr ? 'ANALYSING' : done ? LABEL[ph.outcome] : '';
+  v.crack.style.opacity = done && ph.outcome === 'failed' ? 1 : 0;
+  // the slug in the vial
+  v.st.style.transform = `translateY(${rec ? -2.5 * sustained : tr ? 1.5 : 0}px)`;
+  const blink = done && ph.outcome === 'typed' && ((ph.p > 0.06 && ph.p < 0.2) || ph.frozen && false);
+  v.eyes.style.transform = blink ? 'scaleY(.12)' : (done && ph.outcome === 'failed') ? 'scale(1.2)' : (tr ? 'translateX(-1.5px)' : 'none');
+}
+
+/* mount */
+const live = [makeVial(document.getElementById('liveBig')), makeVial(document.getElementById('liveSmall'))];
+const grid = document.getElementById('grid');
+const pinned = ['recording', 'transcribing', 'typed', 'skipped', 'failed'].map(name => {
+  const cell = document.createElement('div'); cell.className = 'cell';
+  cell.innerHTML = `<div class="z15"></div><div class="nm">${name}</div>`; grid.appendChild(cell);
+  return { name, v: makeVial(cell.querySelector('.z15')) };
+});
+
+function applyTheme() {
+  const t = THEMES[theme];
+  for (const id of ['liveStage', 'gridStage']) { const s = document.getElementById(id);
+    for (const k of ['bg', 'fg', 'glass', 'cap']) s.style.setProperty('--' + k, t[k]); s.style.background = t.desk; }
+}
+applyTheme();
+document.querySelectorAll('[data-theme]').forEach(b => b.onclick = () => { theme = b.dataset.theme;
+  document.querySelectorAll('[data-theme]').forEach(x => x.classList.toggle('on', x === b)); applyTheme(); });
+document.querySelectorAll('[data-pin]').forEach(b => b.onclick = () => { livePin = b.dataset.pin;
+  document.querySelectorAll('[data-pin]').forEach(x => x.classList.toggle('on', x === b)); });
+
+for (let i = 0, t = 0.3; i < 60; i++, t += 0.03) smooth += (speech(t) - smooth) * 0.4;
+sustained = 0.7;
+let last = performance.now() / 1000, acc = 0;
+function frame() {
+  const now = performance.now() / 1000, dt = Math.min(0.05, now - last); last = now;
+  const ph = phaseFor(livePin, now);
+  acc += dt;
+  while (acc > 0.03) { acc -= 0.03;
+    const raw = (ph.st === 'recording' || livePin === 'loop') ? speech(now) : 0;
+    smooth += (raw - smooth) * (raw > smooth ? 0.55 : 0.18);
+    sustained = Math.min(1, Math.max(0, sustained + (smooth > 0.08 ? 0.04 : -0.06))); }
+  live.forEach(v => updateVial(v, ph, now, dt));
+  document.getElementById('liveState').textContent = ph.st === 'done' ? 'done · ' + ph.outcome : ph.st;
+  pinned.forEach(p => updateVial(p.v, phaseFor(p.name, now), now, dt));
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

@@ -1,5 +1,7 @@
 # Audible and Visible Dictation Feedback
 
+> Superseded by ADR-0029 (Blood rewrite).
+
 Slugtale will provide audible start/stop sounds and a small on-screen dictation bar while recording. The bar will show an animated recording indicator plus stop and cancel controls, with Escape also cancelling dictation; it will not show live transcription text in v1.
 
 **Escape is only armed once the system has registered it.** Slugtale records that bare Escape is global only after the registration itself succeeds, so a refused registration leaves it unarmed and the next activation tries again. Recording the decision first would let a failed first registration look complete: the next start would skip the registration and run with no global Escape, which is precisely the uncancellable dictation this ADR exists to prevent. A failed unregistration is treated the same way — the app still believes Escape is global, because the system does, so the request stays retryable.

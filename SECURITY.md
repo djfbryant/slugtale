@@ -2,10 +2,9 @@
 
 ## Supported Versions
 
-Slugtale ships versioned releases starting at `v0.1.0`. Security fixes target
-the latest tagged release and the current `main` branch. Older releases do not
-receive separate security fixes. Use the latest GitHub Release or rebuild the
-latest source.
+The Blood rewrite of Slugtale has no tagged releases yet. Security fixes target
+the latest source. Releases of the earlier Rust/Tauri app are a different
+codebase.
 
 ## Reporting a Vulnerability
 
@@ -26,41 +25,36 @@ users.
 
 ## Current Data Handling
 
-Slugtale is designed as a local-first dictation app.
+Slugtale is a local-only dictation app for Linux.
 
-### App update checks
+### Network
 
-Slugtale checks the GitHub Releases `latest.json` file only after you select
-**Check now**. The app does not download or install the update.
+Slugtale opens no network connections when it runs. It has no telemetry, no
+update check and no remote transcription. Its sockets are Unix sockets.
 
-When a new version exists, a Rust command opens only the Slugtale GitHub Release
-page. The webview cannot supply a URL. It has no direct updater or opener
-permission.
+Setup does use the network: you install the toolchain and libraries, the first
+build fetches Blood packages from GitHub (pinned in `package.lock`), and you
+download the speech model by hand. The daemon loads the model only if its size
+and SHA-256 match.
 
-Release builds still include signed updater artifacts. The updater public key
-stays in `src-tauri/tauri.conf.json` for a future install flow. The current
-check does not download or verify an update artifact.
+### Audio and transcripts
 
-At the time of this policy:
+- Audio is captured with `pw-record` only while recording, held in memory, and
+  processed locally. Slugtale does not write it to disk.
+- The transcript is typed with `wtype` and copied with `wl-copy`. It is passed
+  on standard input, not on the command line.
+- **The transcript stays on the clipboard.** A clipboard manager or clipboard
+  history can keep it.
+- **The daemon writes each transcript to standard error.** Under the systemd
+  user unit, that puts transcript text in your user journal.
+- The settings window shows the last transcript, held in memory only.
+- Slugtale keeps no dictation history of its own.
 
-- Captured audio is processed locally.
-- Transcriptions are not stored as dictation history.
-- No telemetry, analytics, or remote transcription service is used.
-- The app may download a local speech model during setup.
-- Non-secret preferences are stored locally in the app settings file.
-- Usage counts are opt-in, off by default, and stay on the machine. Nothing is
-  written until the user turns them on in Settings, and turning them off deletes
-  the usage file.
-- A daily usage record contains only a local date, a dictation count, a word
-  count, and a speaking duration in seconds. It contains no transcription text,
-  no audio, no application names, and nothing that identifies what was dictated.
-- Time saved is calculated when it is shown and is never stored.
-- The typing challenges that measure typing speed run entirely on the machine.
-  Their passages ship with the app, and only the resulting words-per-minute
-  number is stored, in the settings file.
+### The control socket
 
-Dictation history remains absent: no transcript log, no audio archive, and no
-record of which application was dictated into.
+The daemon listens on `$XDG_RUNTIME_DIR/slugtale.sock` with mode `0600`, or on
+`$SLUGTALE_SOCKET` if set. Any process running as your user can connect and
+start or stop recording. Keep a custom socket path in a private directory.
 
 If future work changes these data-handling guarantees, the security policy and
 user-facing documentation should be updated in the same change.

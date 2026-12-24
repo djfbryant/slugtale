@@ -1,0 +1,24 @@
+Package {
+    name: "slugtale"
+    version: "0.1.0"
+    entry: "slugtale.main"
+    deps: [
+        Dep { name: "audio", source: .Blood, caps: [.Fs] },
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true },
+        Dep { name: "ui.tokens", source: .Blood },
+    ]
+    ffi: Ffi {
+        symbols: ["slug_*"]
+        // `native/setup.sh [cpu|vulkan]` fills native/transcribe and picks the backend:
+        // -lslugtranscribe is a linker script it generates from that build's library list.
+        linux: Link {
+            c_sources: ["native/shim.c", "native/tray.c"]
+            include_dirs: ["native/transcribe/include"]
+            // libdbus, for native/tray.c (the tray icon).
+            c_flags: ["-I/usr/include/dbus-1.0", "-I/usr/lib/dbus-1.0/include"]
+            lib_dirs: ["native/transcribe/lib"]
+            libs: ["slugtranscribe", "dbus-1"]
+        }
+    }
+}

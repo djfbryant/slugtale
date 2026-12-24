@@ -1,0 +1,137 @@
+/// The tray icon on the session bus. Nothing here may stop dictation: with no bus or no tray it
+/// says so once and does nothing more.
+namespace slugtale
+
+/// native/tray.c. Only the main thread calls it.
+pub shareable extern service TrayBus {
+    fn open(theme_path: [u8]) -> i64 = "slug_tray_open"
+    fn close(handle: i64) = "slug_tray_close"
+    fn fd(handle: i64) -> i32 = "slug_tray_fd"
+    fn register(handle: i64) = "slug_tray_register"
+    fn set(handle: i64, status: [u8], icon: [u8], tooltip: [u8]) = "slug_tray_set"
+    fn menu_clear(handle: i64) = "slug_tray_menu_clear"
+    fn menu_add(handle: i64, id: i32, label: [u8], separator: i32, enabled: i32) = "slug_tray_menu_add"
+    fn menu_commit(handle: i64) = "slug_tray_menu_commit"
+    fn next(handle: i64) -> i32 = "slug_tray_next"
+    fn clicked(handle: i64) -> i32 = "slug_tray_clicked"
+    fn poll(fds: [i32], timeout_ms: i32) -> u64 = "slug_poll"
+}
+
+priv const GONE: i32 = -1
+priv const ACTIVATE: i32 = 1
+priv const CLICKED: i32 = 2
+priv const WATCHER: i32 = 3
+priv const REGISTERED: i32 = 4
+priv const REFUSED: i32 = 5
+
+/// A tray command on its way to the socket task, which owns the engine's reply channel.
+@derive(Copy, std.Eq, std.Show)
+pub enum Request {
+    Engine { command: Command },
+    Ui { command: UiCommand },
+}
+
+pub struct Tray {
+    /// 0 when there is no tray.
+    handle: i64 = 0,
+    /// The bus connection's descriptor, -1 when there is no tray.
+    fd: i32 = -1,
+    model: TrayModel = TrayModel {},
+    complained: bool = false,
+}
+
+/// Connects and asks to be shown. `home` locates the icons; `has_ui` offers Settings.
+pub fn Tray.open(home: str, has_ui: bool) -> Tray needs { TrayBus, std.sys.Stdio } {
+    let tray = Tray { model: TrayModel { has_ui } }
+    tray.handle = TrayBus.open(std.bytes.of_str("$home/.local/share/icons"))
+    if tray.handle == 0 {
+        std.sys.Stdio.eprintln("slugtale: no session bus; running without a tray icon")
+        return tray
+    }
+    tray.fd = TrayBus.fd(tray.handle)
+    tray.show()
+    TrayBus.register(tray.handle)
+    tray
+}
+
+pub fn Tray.close(mut t: Tray) needs { TrayBus } {
+    if t.handle != 0 { TrayBus.close(t.handle) }
+    t.handle = 0
+    t.fd = -1
+}
+
+priv fn Tray.show(t: Tray) needs { TrayBus } {
+    if t.handle == 0 { return }
+    let view = t.model.view()
+    TrayBus.set(t.handle, std.bytes.of_str(view.status), std.bytes.of_str(view.icon), std.bytes.of_str(view.tooltip))
+    TrayBus.menu_clear(t.handle)
+    for i in 0..view.menu.len() {
+        let separator = if view.menu[i].separator { 1i32 } else { 0i32 }
+        let enabled = if view.menu[i].enabled { 1i32 } else { 0i32 }
+        TrayBus.menu_add(t.handle, view.menu[i].id, std.bytes.of_str(view.menu[i].label), separator, enabled)
+    }
+    TrayBus.menu_commit(t.handle)
+}
+
+pub fn Tray.event(mut t: Tray, event: EngineEvent, now_ns: u64) needs { TrayBus } {
+    t.model.apply(event, now_ns)
+    // The level changes nothing here and arrives every 30 ms.
+    if !(event is .Level { .. }) { t.show() }
+}
+
+pub fn Tray.tick(mut t: Tray, now_ns: u64) needs { TrayBus } {
+    if t.model.attention_until == 0 { return }
+    t.model.tick(now_ns)
+    if t.model.attention_until == 0 { t.show() }
+}
+
+priv fn Tray.ask(
+    t: Tray,
+    action: TrayAction,
+    requests: std.sync.Channel<Request>,
+    wake: std.os.Fd,
+) -> bool
+needs { std.sys.Net }
+{
+    let request: Request = match action {
+        .StartDictation => .Engine { command: .Start },
+        .StopDictation => .Engine { command: .Stop },
+        .OpenSettings => .Ui { command: .Settings },
+        .Quit => return true,
+    }
+    let _ = requests.send(request)
+    wake_up(wake)
+    false
+}
+
+/// Handles everything waiting on the bus. Commands go to `requests`, followed by a byte on
+/// `wake`. True when the user chose Quit.
+pub fn Tray.pump(mut t: Tray, requests: std.sync.Channel<Request>, wake: std.os.Fd) -> bool
+needs { TrayBus, std.sys.Net, std.sys.Stdio }
+{
+    let quit = false
+    while t.handle != 0 {
+        let code = TrayBus.next(t.handle)
+        if code == 0 { break }
+        if code == ACTIVATE {
+            if t.ask(t.model.activate(), requests, wake) { quit = true }
+        } else if code == CLICKED {
+            if t.model.click(TrayBus.clicked(t.handle)) is .Some(action) {
+                if t.ask(action, requests, wake) { quit = true }
+            }
+        } else if code == WATCHER {
+            TrayBus.register(t.handle)
+        } else if code == REGISTERED {
+            std.sys.Stdio.eprintln("slugtale: tray icon registered")
+        } else if code == REFUSED {
+            if !t.complained {
+                std.sys.Stdio.eprintln("slugtale: no tray to show the icon in; will register when one appears")
+            }
+            t.complained = true
+        } else if code == GONE {
+            std.sys.Stdio.eprintln("slugtale: lost the session bus; no tray icon")
+            t.close()
+        }
+    }
+    quit
+}

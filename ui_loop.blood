@@ -1,0 +1,202 @@
+/// Runs the windows and the tray on the main thread until a signal arrives or the tray says Quit.
+namespace slugtale
+
+priv fn take_events(mut m: UiModel, events: std.sync.Channel<UiEvent>, theme: str, now: u64)
+needs { std.sys.Fs, TrayBus }
+{
+    loop {
+        match events.try_recv() {
+            .Ok(message) => match move message {
+                .Engine { event } => {
+                    m.tray.event(event, now)
+                    m.event(event, now)
+                },
+                .OpenSettings => m.open_settings(),
+                .ReloadTheme => m.palette = load_theme(theme),
+            },
+            .Err(_) => break,
+        }
+    }
+}
+
+const FIRST_RETRY_NS: u64 = 1_000_000_000
+const RETRY_NS: u64 = 10_000_000_000
+
+/// The wait for a UI with no window: `Runner` watches no fds then, and its timers stand still.
+/// Returns after a second, or sooner when a wake pipe, the tray, `control` or a signal is
+/// readable; true for the last two.
+priv fn wait_without_windows(
+    engine_wake: std.os.Fd,
+    socket_wake: std.os.Fd,
+    control: std.os.Fd,
+    signal_fd: i32,
+    tray_fd: i32,
+) -> bool
+needs { TrayBus }
+{
+    let fds: Vec<i32> = [
+        control.borrow().raw_fd(), signal_fd, engine_wake.borrow().raw_fd(), socket_wake.borrow().raw_fd(), tray_fd,
+    ]
+    TrayBus.poll(fds.view_of(), 1_000) & 3 != 0
+}
+
+/// Opens the bar (hidden until there is something to show). False when the desktop or GPU
+/// cannot give us a window.
+pub fn open_ui(mut r: ui.app.Runner<WindowKey, UiMsg>, m: UiModel) -> bool needs { ui.WindowHost, BarPlacement } {
+    BarPlacement.anchor_bottom(BAR_MARGIN)
+    r.set_quit_policy(.Explicit)
+    // Should the last window go during a turn, `next` then returns within a second.
+    r.set_idle_wait_ms(1_000)
+    r.sh.clear()
+    declare_windows(m, mut r.sh)
+    r.reconcile_windows()
+    r.is_open(.Bar { generation: 0 })
+}
+
+/// The UI's event loop. `engine_wake` and `socket_wake` are written after each event sent to
+/// `events`; `control` becoming readable or a signal arriving ends the loop.
+///
+/// The bar's surface dies with its output or compositor. It is then opened afresh, and if that
+/// fails, again after a second, then every ten seconds and at the next recording.
+pub fn run_ui(
+    mut r: ui.app.Runner<WindowKey, UiMsg>,
+    move model: UiModel,
+    events: std.sync.Channel<UiEvent>,
+    engine_wake: std.os.Fd,
+    socket_wake: std.os.Fd,
+    control: std.os.Fd,
+    signals: std.sys.SignalWatcher,
+    theme: str,
+    requests: std.sync.Channel<Request>,
+    tray_wake: std.os.Fd,
+    mut tray: Tray,
+) -> bool
+needs { ui.WindowHost, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Signals, TrayBus }
+{
+    let engine_fd = engine_wake.borrow().raw_fd()
+    let socket_fd = socket_wake.borrow().raw_fd()
+    let control_fd = control.borrow().raw_fd()
+    let signal_fd = match std.sys.Signals.poll_fd(signals) {
+        .Some(fd) => fd.raw_fd(),
+        .None => -1,
+    }
+    let m = move model
+    std.mem.swap(mut m.tray, mut tray)
+    let stopping = false
+    let logo_generation: Option<u64> = .None
+    let font_generation: Option<u64> = .None
+    let warned = false
+    let running = true
+    while running && !stopping {
+        // With the bar lost and no settings window, the only slot `next` could poll is the dead
+        // one, and that poll never returns. Reconciling here closes it instead.
+        if r.open_count() == 0 || (m.bar_down && !m.settings_open) {
+            if wait_without_windows(engine_wake, socket_wake, control, signal_fd, m.tray.fd) {
+                stopping = true
+                break
+            }
+            let now = std.sys.Clock.now()
+            drain(engine_wake)
+            drain(socket_wake)
+            take_events(mut m, events, theme, now)
+            m.tray.tick(now)
+            if m.tray.pump(requests, tray_wake) {
+                stopping = true
+                break
+            }
+            m.bar.tick(now)
+            m.retry_bar(now)
+            r.sh.clear()
+            declare_windows(m, mut r.sh)
+            r.reconcile_windows()
+        } else {
+            running = r.next(
+                mut m,
+                |state, mut sh| {
+                    declare_windows(state, mut sh)
+                    sh.fd(engine_fd, .Wake)
+                    sh.fd(socket_fd, .Wake)
+                    sh.fd(control_fd, .Stop)
+                    if signal_fd >= 0 { sh.fd(signal_fd, .Stop) }
+                    if state.tray.fd >= 0 { sh.fd(state.tray.fd, .TrayBus) }
+                    if state.tray.model.attention_until != 0 {
+                        sh.every("attention", std.time.millis(500), .Tick)
+                    }
+                    if state.bar.visible() { sh.every("frame", std.time.millis(16), .Tick) }
+                    sh.every("theme", std.time.seconds(2), .ThemeTick)
+                },
+                |window, state, mut v| draw_window(window, state, mut v),
+                |mut state, move message, mut _cmds| {
+                    let now = std.sys.Clock.now()
+                    state.now_ns = now
+                    match message {
+                        .Wake => {
+                            drain(engine_wake)
+                            drain(socket_wake)
+                            take_events(mut state, events, theme, now)
+                        },
+                        .Stop => stopping = true,
+                        .TrayBus => if state.tray.pump(requests, tray_wake) { stopping = true },
+                        .Tick => {
+                            state.bar.tick(now)
+                            state.tray.tick(now)
+                        },
+                        .ThemeTick => {
+                            // libdbus may hold messages it has read while the fd stays quiet.
+                            if state.tray.pump(requests, tray_wake) { stopping = true }
+                            state.palette = load_theme(theme)
+                            state.retry_bar(now)
+                        },
+                        .CloseSettings => state.settings_open = false,
+                        .BarLost => state.bar_generation += 1,
+                        .CopyTranscript => try {
+                            copy_text(state.last_transcript)?
+                            state.copied = true
+                        } catch {
+                            SideEffectError { message } => std.sys.Stdio.eprintln("slugtale: $message"),
+                        },
+                    }
+                },
+            )
+        }
+        if !running || stopping { break }
+        // `next` may return after `update` changed the model and before the shell has run again,
+        // so a window that is wanted but not open has failed only if `Runner` says so. Otherwise
+        // the next turn opens it, and `wake_now` keeps that turn from sleeping first.
+        let bar_key = WindowKey.Bar { generation: m.bar_generation }
+        if r.is_open(bar_key) {
+            warned = false
+        } else if !m.bar_down && !r.has_open_error(bar_key) {
+            r.wake_now()
+        } else if !m.bar_down {
+            if !warned { std.sys.Stdio.eprintln("slugtale: cannot open the dictation bar; will keep trying") }
+            m.bar_failed(std.sys.Clock.now() + if warned { RETRY_NS } else { FIRST_RETRY_NS })
+            warned = true
+        }
+        // Fonts, like images, belong to the window.
+        if font_generation != .Some(m.bar_generation) && r.is_open(bar_key) {
+            r.with_window(bar_key) { mut sh => m.bar_face = register_label_font(mut sh, m.label_font) }
+            font_generation = .Some(m.bar_generation)
+        }
+        // A new settings window needs the logo uploaded to it before it can be drawn.
+        let key = WindowKey.Settings { generation: m.settings_generation }
+        if m.settings_open && logo_generation != .Some(m.settings_generation) && r.is_open(key) {
+            r.with_window(key) { mut sh => m.logo = upload_logo(mut sh) }
+            r.invalidate(key)
+            r.wake_now()
+            logo_generation = .Some(m.settings_generation)
+        }
+        // A window that cannot open is not asked for again until the user asks.
+        if m.settings_open && !r.is_open(key) {
+            if r.has_open_error(key) {
+                std.sys.Stdio.eprintln("slugtale: cannot open the settings window")
+                m.settings_open = false
+            } else {
+                r.wake_now()
+            }
+        }
+    }
+    // The tray outlives a UI that stopped by itself.
+    std.mem.swap(mut m.tray, mut tray)
+    stopping
+}

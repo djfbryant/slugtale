@@ -1,0 +1,180 @@
+namespace slugtale
+
+/// The effects that matter to these tests, one word each. Level events are left out.
+priv fn describe(effects: Vec<Effect>) -> str {
+    let out = ""
+    for effect in effects {
+        let word: str = match effect {
+            .StartCapture => "start ",
+            .StopCapture => "stop ",
+            .Transcribe { samples } => "transcribe(${samples.len()}) ",
+            .Deliver { text } => "deliver($text) ",
+            .Notify { message } => "notify($message) ",
+            .Publish { event } => match event {
+                .StateChanged { state } => "${state.name()} ",
+                .Level { .. } => "",
+                .Transcript { .. } => "",
+                .Skipped { reason } => "skipped($reason) ",
+                .Failed { .. } => "",
+            },
+        }
+        out = "$out$word"
+    }
+    out.trim().clone()
+}
+
+priv fn send(mut e: Engine, move input: Input) -> str {
+    let effects: Vec<Effect> = []
+    let _ = e.handle(move input, mut effects)
+    describe(effects)
+}
+
+priv fn reply(mut e: Engine, command: Command) -> str {
+    let effects: Vec<Effect> = []
+    e.command(command, mut effects).line()
+}
+
+priv fn loud(len: u64) -> Vec<f32> { Vec.filled(len, 0.1f32) }
+priv fn quiet(len: u64) -> Vec<f32> { Vec.filled(len, 0.005f32) }
+
+test "a recording goes idle, recording, transcribing, idle" {
+    let e = Engine.new()
+    assert send(mut e, .Command { command: .Start }) == "recording start"
+    assert send(mut e, .Audio { samples: loud(8000) }) == ""
+    assert send(mut e, .Command { command: .Stop }) == "transcribing stop"
+    // Audio still in flight after the key is released is part of the recording.
+    assert send(mut e, .Audio { samples: loud(100) }) == ""
+    assert send(mut e, .CaptureEnded { error: .None }) == "transcribe(8100)"
+    assert send(mut e, .Transcribed { text: "  hello there \n" }) == "deliver(hello there) idle"
+    assert reply(mut e, .Status) == "idle"
+}
+
+test "commands that do not apply are ignored" {
+    let e = Engine.new()
+    assert reply(mut e, .Stop) == "ignored: not recording"
+    assert reply(mut e, .Start) == "ok recording"
+    assert reply(mut e, .Start) == "ignored: already recording"
+    assert reply(mut e, .Stop) == "ok transcribing"
+    assert reply(mut e, .Start) == "ignored: busy transcribing"
+    assert reply(mut e, .Toggle) == "ignored: busy transcribing"
+    assert reply(mut e, .Stop) == "ignored: not recording"
+    assert reply(mut e, .Status) == "transcribing"
+}
+
+test "toggle starts and stops" {
+    let e = Engine.new()
+    assert reply(mut e, .Toggle) == "ok recording"
+    assert reply(mut e, .Toggle) == "ok transcribing"
+}
+
+test "audio and late results are dropped when idle" {
+    let e = Engine.new()
+    assert send(mut e, .Audio { samples: loud(8000) }) == ""
+    assert send(mut e, .CaptureEnded { error: .None }) == ""
+    assert send(mut e, .Transcribed { text: "stale" }) == ""
+}
+
+test "a recording stops itself at five minutes" {
+    let e = Engine.new()
+    let _ = send(mut e, .Command { command: .Start })
+    assert send(mut e, .Audio { samples: loud(MAX_SAMPLES - 1) }) == ""
+    assert send(mut e, .Audio { samples: loud(1000) }) == "transcribing stop"
+    assert reply(mut e, .Status) == "transcribing"
+    assert send(mut e, .CaptureEnded { error: .None }) == "transcribe(4800000)"
+}
+
+test "a recording under 0.3 s is skipped" {
+    let e = Engine.new()
+    let _ = send(mut e, .Command { command: .Start })
+    let _ = send(mut e, .Audio { samples: loud(MIN_SAMPLES - 1) })
+    let _ = send(mut e, .Command { command: .Stop })
+    assert send(mut e, .CaptureEnded { error: .None }) == "skipped(too short) idle"
+}
+
+test "0.3 s of speech is enough" {
+    let e = Engine.new()
+    let _ = send(mut e, .Command { command: .Start })
+    let _ = send(mut e, .Audio { samples: loud(MIN_SAMPLES) })
+    let _ = send(mut e, .Command { command: .Stop })
+    assert send(mut e, .CaptureEnded { error: .None }) == "transcribe(4800)"
+}
+
+test "a recording with no voice is skipped" {
+    let e = Engine.new()
+    let _ = send(mut e, .Command { command: .Start })
+    let _ = send(mut e, .Audio { samples: quiet(32000) })
+    let _ = send(mut e, .Command { command: .Stop })
+    assert send(mut e, .CaptureEnded { error: .None }) == "skipped(no speech) idle"
+}
+
+test "a level is published for every 30 ms chunk and for the tail" {
+    let e = Engine.new()
+    let effects: Vec<Effect> = []
+    let _ = e.command(.Start, mut effects)
+    effects.clear()
+    let _ = e.handle(.Audio { samples: loud(700) }, mut effects)
+    let _ = e.handle(.Audio { samples: loud(300) }, mut effects)
+    assert effects.len() == 2
+    let _ = e.handle(.CaptureEnded { error: .None }, mut effects)
+    let levels = 0u64
+    for effect in effects {
+        if effect is .Publish { event } {
+            if event is .Level { .. } { levels += 1 }
+        }
+    }
+    assert levels == 3
+}
+
+test "an empty transcript delivers nothing" {
+    let e = Engine.new()
+    let _ = send(mut e, .Command { command: .Start })
+    let _ = send(mut e, .Audio { samples: loud(8000) })
+    let _ = send(mut e, .Command { command: .Stop })
+    let _ = send(mut e, .CaptureEnded { error: .None })
+    assert send(mut e, .Transcribed { text: "  " }) == "skipped(empty transcript) idle"
+}
+
+test "a transcript of filler words only is recognised" {
+    assert is_only_filler("Mm.")
+    assert is_only_filler("Uh, um.")
+    assert is_only_filler("Uh-huh!")
+    assert is_only_filler("Hmm… ah?")
+    assert !is_only_filler("Um, send the email.")
+    assert !is_only_filler("Ohio.")
+    assert !is_only_filler("42")
+}
+
+test "a filler transcript delivers nothing" {
+    let e = Engine.new()
+    let _ = send(mut e, .Command { command: .Start })
+    let _ = send(mut e, .Audio { samples: loud(8000) })
+    let _ = send(mut e, .Command { command: .Stop })
+    let _ = send(mut e, .CaptureEnded { error: .None })
+    assert send(mut e, .Transcribed { text: "Mm." }) == "skipped(filler) idle"
+}
+
+test "a transcript that only contains a filler word is delivered" {
+    let e = Engine.new()
+    let _ = send(mut e, .Command { command: .Start })
+    let _ = send(mut e, .Audio { samples: loud(8000) })
+    let _ = send(mut e, .Command { command: .Stop })
+    let _ = send(mut e, .CaptureEnded { error: .None })
+    assert send(mut e, .Transcribed { text: "Um, send the email." }) == "deliver(Um, send the email.) idle"
+}
+
+test "capture and transcription failures are notified" {
+    let e = Engine.new()
+    let _ = send(mut e, .Command { command: .Start })
+    assert send(mut e, .CaptureEnded { error: .Some("no mic") })
+        == "notify(no mic) skipped(too short) idle"
+    let _ = send(mut e, .Command { command: .Start })
+    let _ = send(mut e, .Audio { samples: loud(8000) })
+    assert send(mut e, .CaptureEnded { error: .None }) == "transcribing transcribe(8000)"
+    assert send(mut e, .TranscribeFailed { reason: "boom" }) == "notify(boom) idle"
+}
+
+test "shutting down while recording stops the capture" {
+    let e = Engine.new()
+    let _ = send(mut e, .Command { command: .Start })
+    assert send(mut e, .Shutdown) == "stop"
+}

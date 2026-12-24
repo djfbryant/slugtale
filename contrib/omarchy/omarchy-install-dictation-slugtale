@@ -1,0 +1,20 @@
+#!/bin/bash
+
+# omarchy:summary=Configure Slugtale (Blood) as the dictation backend
+
+set -e
+
+model="$HOME/.local/share/slugtale/models/parakeet-tdt-0.6b-v2-Q8_0.gguf"
+if ! command -v slugtale >/dev/null; then
+  echo "slugtale is not installed in ~/.local/bin." >&2
+  exit 1
+fi
+if [[ ! -f $model ]]; then
+  echo "The Parakeet model is missing: $model" >&2
+  exit 1
+fi
+
+echo "Starting Slugtale dictation..."
+systemctl --user enable --now slugtale.service
+omarchy-dictation-use slugtale
+omarchy-notification-send -g "Slugtale is ready" "Hold Ctrl + \` to dictate." -t 10000

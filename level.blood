@@ -1,0 +1,28 @@
+/// The perceptual voice level, ported from the Rust app's audio_capture/signal.rs.
+namespace slugtale
+
+pub const NOISE_FLOOR: f32 = 0.012
+pub const SPEECH_CEILING: f32 = 0.18
+/// A level strictly above this counts as speech.
+pub const VOICE_LEVEL: f32 = 0.08
+
+pub fn voice_level_from_rms(rms: f32) -> f32 {
+    let normalized = (rms - NOISE_FLOOR) / (SPEECH_CEILING - NOISE_FLOOR)
+    if !(normalized > 0.0f32) { return 0.0f32 }
+    if normalized >= 1.0f32 { return 1.0f32 }
+    std.f64.sqrt(normalized.to_f64()).to_f32()
+}
+
+pub fn is_voice_level(level: f32) -> bool {
+    level > VOICE_LEVEL
+}
+
+pub fn rms(samples: [f32]) -> f32 {
+    if samples.len() == 0 { return 0.0f32 }
+    let sum = 0.0f64
+    for i in 0..samples.len() {
+        let v = samples[i].to_f64()
+        sum += v * v
+    }
+    std.f64.sqrt(sum / samples.len().to_f64()).to_f32()
+}

@@ -1,0 +1,123 @@
+/// What the tray icon shows for each state, and what a click on it does. Pure; tray_host.blood
+/// puts it on the session bus.
+namespace slugtale
+
+/// How long the icon asks for attention after a failure.
+pub const ATTENTION_NS: u64 = 4_000_000_000
+/// How much of the last transcript the tooltip carries.
+pub const TOOLTIP_CHARS: u64 = 80
+
+pub const MENU_DICTATE: i32 = 1
+pub const MENU_SETTINGS: i32 = 2
+pub const MENU_SEPARATOR: i32 = 3
+pub const MENU_QUIT: i32 = 4
+
+@derive(std.Eq, std.Show, Copy)
+pub enum TrayAction {
+    StartDictation,
+    StopDictation,
+    OpenSettings,
+    Quit,
+}
+
+@derive(std.Eq, std.Show)
+pub struct MenuItem {
+    id: i32,
+    label: str,
+    enabled: bool,
+    separator: bool,
+}
+
+pub struct TrayView {
+    status: str,
+    icon: str,
+    tooltip: str,
+    menu: Vec<MenuItem>,
+}
+
+pub struct TrayModel {
+    state: State = State.Idle,
+    transcript: str = "",
+    /// When the icon stops asking for attention; 0 when it is not.
+    attention_until: u64 = 0,
+    /// Whether there is a settings window to open.
+    has_ui: bool = false,
+}
+
+pub fn TrayModel.apply(mut t: TrayModel, event: EngineEvent, now_ns: u64) {
+    match event {
+        .StateChanged { state } => {
+            t.state = state
+            if state == State.Recording { t.attention_until = 0 }
+        },
+        .Transcript { text } => t.transcript = text.clone(),
+        .Failed { .. } => t.attention_until = now_ns + ATTENTION_NS,
+        _ => (),
+    }
+}
+
+/// Ends the call for attention once its time is up.
+pub fn TrayModel.tick(mut t: TrayModel, now_ns: u64) {
+    if now_ns >= t.attention_until { t.attention_until = 0 }
+}
+
+/// `text` with every run of whitespace, newlines included, as one space.
+priv fn one_line(text: str) -> str {
+    let words: Vec<str> = []
+    for word in std.text.split_whitespace(text) {
+        words.push(word.clone())
+    }
+    std.text.join(words, " ")
+}
+
+priv fn item(id: i32, label: str, enabled: bool) -> MenuItem {
+    MenuItem { id, label: label.clone(), enabled, separator: false }
+}
+
+pub fn TrayModel.view(t: TrayModel) -> TrayView {
+    let icon: str = match t.state {
+        .Idle => "slugtale",
+        .Recording => "slugtale-recording",
+        .Transcribing => "slugtale-transcribing",
+    }
+    let line: str = match t.state {
+        .Idle => "Idle",
+        .Recording => "Recording",
+        .Transcribing => "Transcribing",
+    }
+    // The first line is the tooltip title, the only part Omarchy's bar shows; the rest is its text.
+    let tooltip: str = if t.transcript == "" { "Slugtale · $line" } else {
+        "Slugtale · $line\nLast: ${shorten(one_line(t.transcript), TOOLTIP_CHARS)}"
+    }
+    let dictate: MenuItem = match t.state {
+        .Idle => item(MENU_DICTATE, "Start dictation", true),
+        .Recording => item(MENU_DICTATE, "Stop dictation", true),
+        // The engine would ignore a start now.
+        .Transcribing => item(MENU_DICTATE, "Start dictation", false),
+    }
+    let menu: Vec<MenuItem> = [
+        dictate,
+        item(MENU_SETTINGS, "Settings…", t.has_ui),
+        MenuItem { id: MENU_SEPARATOR, label: "", enabled: false, separator: true },
+        item(MENU_QUIT, "Quit Slugtale", true),
+    ]
+    let status: str = if t.attention_until != 0 { "NeedsAttention" } else { "Active" }
+    TrayView { status, icon, tooltip, menu }
+}
+
+/// What choosing menu entry `id` asks for. The dictate entry does what its label says.
+pub fn TrayModel.click(t: TrayModel, id: i32) -> Option<TrayAction> {
+    if id == MENU_DICTATE {
+        return match t.state {
+            .Idle => .Some(.StartDictation),
+            .Recording => .Some(.StopDictation),
+            .Transcribing => .None,
+        }
+    }
+    if id == MENU_SETTINGS { return .Some(.OpenSettings) }
+    if id == MENU_QUIT { return .Some(.Quit) }
+    .None
+}
+
+/// A left click on the icon.
+pub fn TrayModel.activate(t: TrayModel) -> TrayAction { .OpenSettings }

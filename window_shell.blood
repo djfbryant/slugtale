@@ -1,0 +1,63 @@
+/// Which windows exist, and turning the logo into an image.
+namespace slugtale
+
+@derive(Copy, std.Eq)
+pub enum WindowKey {
+    Bar { generation: u64 },
+    Settings { generation: u64 },
+}
+
+/// Declares the windows the model wants. The bar is always open and only shown while busy; its
+/// place at the bottom centre comes from `BarPlacement`.
+pub fn declare_windows(m: UiModel, mut sh: ui.app.Shell<WindowKey, UiMsg>) {
+    if !m.bar_down {
+        sh.window_with(.Bar { generation: m.bar_generation }, "Slugtale bar", ui.app.WindowSpec {
+            kind: .OverlayHud {
+                size: ui.app.Size.new(BAR_W, BAR_H)
+                ignores_mouse: true
+                visible: m.bar.visible()
+            }
+        })
+        sh.on_close(.BarLost)
+    }
+    if m.settings_open {
+        // The window title becomes the app id: "slugtale".
+        sh.window_with(.Settings { generation: m.settings_generation }, "Slugtale", ui.app.WindowSpec {
+            kind: .Standard {
+                initial_size: ui.app.Size.new(SETTINGS_W, SETTINGS_H)
+                min: .Some(ui.app.Size.new(SETTINGS_W, SETTINGS_H))
+                close: .Ask
+            }
+        })
+        sh.on_close(.CloseSettings)
+    }
+}
+
+pub fn draw_window(window: WindowKey, m: UiModel, mut v: ui.View<UiMsg>) {
+    match window {
+        .Bar { .. } => draw_bar(m, mut v),
+        .Settings { .. } => draw_settings(m, mut v),
+    }
+}
+
+/// Stages the layer-shell placement the bar opens with: bottom edge, centred, no keyboard.
+/// `ui.app.Runner` cannot ask for this itself. It stays staged, and only panel windows read it.
+pub shareable extern service BarPlacement {
+    fn anchor_bottom(margin: i32) = "slug_anchor_bar"
+}
+
+/// Leaves the vial's foot 48 points above the screen's bottom edge: the window has 8 more below it.
+pub const BAR_MARGIN: i32 = 40
+
+/// Registers the label's font with the bar window. Returns the face to draw the label in.
+pub fn register_label_font(mut sh: ui.Window, path: str) -> u8 needs { ui.WindowHost } {
+    if path != "" && sh.font(ui.FACE_USER, path, ui.FACE_BOLD) { ui.FACE_USER } else { ui.FACE_MONO }
+}
+
+/// Hands the logo to the settings window's GPU. An image belongs to the window it was uploaded to.
+pub fn upload_logo(mut sh: ui.Window) -> ui.ImageId needs { ui.WindowHost } {
+    let pixels: Vec<u8> = try { std.enc.base64_decode_vec(std.bytes.of_str(LOGO_BASE64), std.enc.Base64.Standard)? } catch {
+        std.Malformed { .. } => return ui.ImageId.none(),
+    }
+    sh.upload_image(pixels.view_of(), LOGO_SIZE, LOGO_SIZE)
+}

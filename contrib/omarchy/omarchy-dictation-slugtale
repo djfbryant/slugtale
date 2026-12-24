@@ -1,0 +1,34 @@
+#!/bin/bash
+
+# omarchy:summary=Record dictation using Slugtale (Blood)
+# omarchy:args=<start|stop|toggle>
+
+# The slugtale daemon types the transcript into the focused window itself, so
+# stop only has to end the recording. Its clients exit nonzero when no daemon
+# answers.
+
+daemon_up() {
+  slugtale status >/dev/null 2>&1
+}
+
+ensure_daemon() {
+  daemon_up && return 0
+  systemctl --user start slugtale.service || return 1
+  for _ in $(seq 50); do
+    daemon_up && return 0
+    sleep 0.1
+  done
+  echo "Slugtale did not start; see: journalctl --user -u slugtale" >&2
+  return 1
+}
+
+case "${1:-}" in
+  start) ensure_daemon && slugtale start >/dev/null ;;
+  stop)
+    # Nothing to stop when the daemon isn't running.
+    daemon_up || exit 0
+    slugtale stop >/dev/null
+    ;;
+  toggle) ensure_daemon && slugtale toggle >/dev/null ;;
+  *) echo "Usage: omarchy dictation slugtale <start|stop|toggle>" >&2; exit 1 ;;
+esac

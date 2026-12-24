@@ -1,0 +1,367 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Slugtale dictation bar concepts</title>
+<style>
+  .wrap { font-family: var(--font-sans, system-ui, sans-serif); color: var(--foreground, #eee); }
+  .controls { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 14px; font-size: 13px; }
+  .controls .grp { display: flex; gap: 4px; margin-right: 10px; }
+  .controls button {
+    font: inherit; font-size: 12px; padding: 4px 9px; border-radius: 6px; cursor: pointer;
+    border: 1px solid var(--border, #444); background: var(--secondary, #222); color: var(--foreground, #eee);
+  }
+  .controls button.on { background: var(--primary, #d4142c); color: var(--primary-foreground, #fff); border-color: transparent; }
+  .controls .lbl { color: var(--muted-foreground, #999); margin-right: 2px; }
+  .concept { margin-bottom: 18px; }
+  .concept h3 { margin: 0 0 2px; font-size: 15px; }
+  .concept h3 .rec { font-size: 11px; font-weight: 600; margin-left: 6px; padding: 1px 6px; border-radius: 4px;
+    background: var(--primary, #d4142c); color: var(--primary-foreground, #fff); vertical-align: 2px; }
+  .concept p { margin: 0 0 8px; font-size: 13px; color: var(--muted-foreground, #aaa); }
+  .stage { border-radius: var(--radius, 10px); padding: 16px; display: flex; flex-direction: column; align-items: center; gap: 10px;
+    position: relative; overflow: hidden; }
+  .stage .state { position: absolute; top: 8px; left: 12px; font: 11px var(--font-mono, monospace); opacity: .7; color: #cfd8dc; }
+  .stage .size { font: 10px var(--font-mono, monospace); opacity: .55; color: #cfd8dc; }
+  .big { zoom: 2; }
+  .slot { height: 56px; display: flex; align-items: center; justify-content: center; }
+  .big.slot { height: 56px; }
+
+  /* Bar shared */
+  .bar { position: relative; box-sizing: border-box; background: var(--bg); border: 1px solid var(--border);
+    border-radius: 999px; transition: opacity 140ms ease, transform 220ms cubic-bezier(.3,1.4,.5,1); overflow: hidden; }
+  .bar.hidden { opacity: 0; transform: translateY(6px); }
+  .abs { position: absolute; }
+  .b { position: absolute; border-radius: 2px; transition: height 70ms linear, top 70ms linear, background-color 120ms, opacity 120ms; }
+  .glyph { position: absolute; display: flex; align-items: center; gap: 5px; font-size: 11.5px; font-weight: 600;
+    color: var(--fg); transition: opacity 100ms; white-space: nowrap; opacity: 0; }
+  .glyph .g { font-size: 13px; }
+  .t-typed .g { color: var(--accent); }
+  .t-skipped { color: var(--muted2) !important; }
+  .t-failed { color: var(--red) !important; }
+  .mono { font-family: var(--font-mono, ui-monospace, monospace); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="controls">
+    <div class="grp"><span class="lbl">Theme</span>
+      <button data-theme="longwave" class="on">Longwave</button>
+      <button data-theme="blood">Blood</button>
+    </div>
+    <div class="grp"><span class="lbl">State</span>
+      <button data-pin="loop" class="on">Loop</button>
+      <button data-pin="recording">Recording</button>
+      <button data-pin="transcribing">Transcribing</button>
+      <button data-pin="typed">Typed</button>
+      <button data-pin="skipped">Skipped</button>
+      <button data-pin="failed">Failed</button>
+    </div>
+  </div>
+  <div id="concepts"></div>
+</div>
+
+<script>
+const THEMES = {
+  longwave: { bg:'#07141b', fg:'#ebf4ee', accent:'#ff6745', muted:'#416068', muted2:'#7f9ea3', border:'#345361', red:'#ff6847',
+              desk:'radial-gradient(120% 140% at 30% 20%, #17323b 0%, #0a1a21 55%, #040e13 100%)' },
+  blood:    { bg:'#0d0406', fg:'#f3e6e8', accent:'#ff3b4e', muted:'#5a2a32', muted2:'#8a6b70', border:'#3a1218', red:'#ff3b4e',
+              desk:'radial-gradient(120% 140% at 30% 20%, #3a0d16 0%, #1a0609 55%, #080203 100%)' },
+};
+const CRIMSON = '#d4142c', CRIMSON_HI = '#ff3b4e';
+
+function slugSVG(size, opts = {}) {
+  const bg = 'var(--bg)';
+  return `<svg width="${size}" height="${size}" viewBox="0 0 256 256" style="overflow:visible">
+    <g class="eyes" style="transition: transform 180ms cubic-bezier(.3,1.3,.5,1)">
+      <path d="M119 74 C114 56 104 44 92 36" fill="none" stroke="${CRIMSON}" stroke-width="12" stroke-linecap="round"/>
+      <path d="M137 74 C142 56 152 44 164 36" fill="none" stroke="${CRIMSON}" stroke-width="12" stroke-linecap="round"/>
+      <g class="eyeballs" style="transform-origin: 128px 34px; transition: transform 60ms">
+        <circle cx="90" cy="34" r="16" fill="${CRIMSON_HI}"/><circle cx="166" cy="34" r="16" fill="${CRIMSON_HI}"/>
+        <circle cx="94" cy="30" r="5" fill="#ffd6db"/><circle cx="170" cy="30" r="5" fill="#ffd6db"/>
+      </g>
+    </g>
+    <path d="M128 52 C128 52 58 128 58 168 A70 70 0 0 0 198 168 C198 128 128 52 128 52 Z" fill="${CRIMSON}"/>
+    ${opts.noBars ? '' : `<g fill="${bg}">
+      <rect x="95" y="160" width="12" height="22" rx="6"/><rect x="112" y="146" width="12" height="50" rx="6"/>
+      <rect x="129" y="134" width="12" height="74" rx="6"/><rect x="146" y="150" width="12" height="42" rx="6"/>
+      <rect x="163" y="162" width="12" height="18" rx="6"/></g>`}
+    <path d="M184 214 C184 214 174 226 174 232 A10 10 0 0 0 194 232 C194 226 184 214 184 214 Z" fill="#9a0c1f"/>
+  </svg>`;
+}
+
+/* ---------- simulated speech ---------- */
+let rawLevel = 0, smooth = 0, history = new Array(48).fill(0), sustained = 0;
+function speech(t) {
+  const words = Math.sin(t * 0.9) > -0.55 ? 1 : 0.06;          // occasional pauses
+  const syll = Math.max(0, Math.sin(t * 7.3) * 0.6 + Math.sin(t * 3.1 + 1) * 0.4);
+  const n = (Math.sin(t * 53.1) * Math.sin(t * 31.7)) * 0.12;
+  return Math.min(1, Math.max(0, (0.25 + syll * 0.8 + n) * words));
+}
+
+/* ---------- timeline ---------- */
+const REC = 4.2, TRANS = 0.9, DONE = 0.75, GAP = 0.7, CYCLE = REC + TRANS + DONE + GAP;
+const OUTCOMES = ['typed', 'skipped', 'failed'];
+let pin = 'loop', theme = 'longwave';
+
+function phase(now) {
+  if (pin !== 'loop') {
+    if (pin === 'recording') return { st: 'recording', p: (now % 6) };
+    if (pin === 'transcribing') return { st: 'transcribing', p: (now % 10) };
+    return { st: 'done', p: 0.3, outcome: pin };
+  }
+  const k = Math.floor(now / CYCLE), t = now % CYCLE, outcome = OUTCOMES[k % 3];
+  if (t < REC) return { st: 'recording', p: t, outcome };
+  if (t < REC + TRANS) return { st: 'transcribing', p: t - REC, outcome };
+  if (t < REC + TRANS + DONE) return { st: 'done', p: t - REC - TRANS, outcome };
+  return { st: 'hidden', p: 0, outcome };
+}
+
+const DONE_TEXT = { typed: ['✓', 'Typed'], skipped: ['—', 'No speech'], failed: ['!', 'Failed'] };
+function glyphHTML(cls = '') { return `<div class="glyph ${cls}"><span class="g"></span><span class="tx"></span></div>`; }
+function setGlyph(el, outcome, show) {
+  el.style.opacity = show ? 1 : 0;
+  if (!outcome) return;
+  el.className = el.className.replace(/ t-\w+/g, '') + ' t-' + outcome;
+  el.querySelector('.g').textContent = DONE_TEXT[outcome][0];
+  el.querySelector('.tx').textContent = DONE_TEXT[outcome][1];
+}
+function lvAt(i, n) { // per-bar level from recent history, newest on the right
+  const idx = history.length - 1 - Math.round((n - 1 - i) * 1.6);
+  return history[Math.max(0, idx)];
+}
+function barColor(l) { return l > 0.08 ? 'var(--accent)' : 'var(--muted)'; }
+
+/* ---------- concepts ---------- */
+const concepts = [];
+
+// 1. Pulse
+concepts.push({
+  name: 'Pulse', rec: true, w: 232, h: 46,
+  pitch: 'The living logo: a mini blood-slug listens beside a waveform, with a timer. Transcribing collapses to the logo’s five bars.',
+  build(bar) {
+    bar.innerHTML = `<div class="abs slug" style="left:9px;top:7px">${slugSVG(30)}</div>
+      ${Array.from({length:17}, (_, i) => `<div class="b" style="left:${50 + i*8}px;width:3px"></div>`).join('')}
+      <div class="abs mono timer" style="right:14px;top:15px;font-size:11px;color:var(--fg);transition:opacity 120ms"></div>
+      ${glyphHTML()}`;
+    this.bars = [...bar.querySelectorAll('.b')]; this.timer = bar.querySelector('.timer');
+    this.eyes = bar.querySelector('.eyes'); this.eyeballs = bar.querySelector('.eyeballs');
+    this.glyph = bar.querySelector('.glyph'); this.glyph.style.left = '92px'; this.glyph.style.top = '14px';
+  },
+  update(ph, now) {
+    const rec = ph.st === 'recording', tr = ph.st === 'transcribing', done = ph.st === 'done';
+    const five = [4, 6, 8, 10, 12];
+    this.bars.forEach((b, i) => {
+      let h, c = 'var(--muted)', o = 1;
+      if (rec) { const l = lvAt(i, 17); h = 3 + 21 * l; c = barColor(l); }
+      else if (tr) {
+        const k = five.indexOf(i);
+        if (k < 0) { h = 0; o = 0; }
+        else { const pos = (ph.p % 0.55) / 0.55 * 6 - 0.5; const g = Math.exp(-((k - pos) ** 2) / 0.8); h = 5 + 13 * g; c = 'var(--accent)'; o = 0.45 + 0.55 * g; }
+      } else { h = 0; o = 0; }
+      b.style.height = h + 'px'; b.style.top = (22 - h / 2) + 'px'; b.style.background = c; b.style.opacity = o;
+    });
+    this.timer.style.opacity = rec ? 1 : 0;
+    if (rec) this.timer.textContent = '0:0' + Math.floor(ph.p + 3);
+    this.eyes.style.transform = `translateY(${rec ? -sustained * 60 : 0}px)`;
+    const blink = done && ph.outcome === 'typed' && ph.p > 0.05 && ph.p < 0.2;
+    this.eyeballs.style.transform = blink ? 'scaleY(.15)' : (ph.outcome === 'failed' && done ? 'translateY(10px)' : 'none');
+    setGlyph(this.glyph, ph.outcome, done);
+  }
+});
+
+// 2. Trail
+concepts.push({
+  name: 'Trail', w: 248, h: 46,
+  pitch: 'A tiny slug glides forward as you speak, leaving a fading trail of waveform marks.',
+  build(bar) {
+    bar.innerHTML = `<div class="abs" style="left:14px;right:14px;top:33px;height:1px;background:var(--muted);opacity:.5"></div>
+      <div class="marks"></div><div class="abs slug" style="top:6px;transition:left 180ms cubic-bezier(.3,1.2,.5,1)">${slugSVG(28)}</div>
+      ${glyphHTML()}`;
+    this.marksEl = bar.querySelector('.marks'); this.slug = bar.querySelector('.slug'); this.marks = []; this.lastEmit = 0; this.x = 150;
+    this.glyph = bar.querySelector('.glyph'); this.glyph.style.right = '16px'; this.glyph.style.top = '14px';
+  },
+  update(ph, now, dt) {
+    const rec = ph.st === 'recording', tr = ph.st === 'transcribing', done = ph.st === 'done';
+    const target = rec ? 150 + smooth * 24 : (tr || done ? 108 : 150);
+    this.x = target; this.slug.style.left = this.x + 'px';
+    if (rec && now - this.lastEmit > 0.06 && smooth > 0.08) {
+      this.lastEmit = now;
+      const el = document.createElement('div'); el.className = 'b'; el.style.width = '3px'; el.style.transition = 'none';
+      this.marksEl.appendChild(el); this.marks.push({ el, x: this.x + 12, h: 4 + 16 * smooth, age: 0 });
+    }
+    this.marks = this.marks.filter(m => {
+      m.age += dt;
+      if (tr) m.x += (this.x + 12 - m.x) * Math.min(1, dt * 9); else m.x -= 55 * dt;
+      const life = tr ? 0.35 : 1.4, a = Math.max(0, 1 - m.age / life);
+      if (a <= 0 || m.x < 14 || !(rec || tr)) { m.el.remove(); return false; }
+      m.el.style.left = m.x + 'px'; m.el.style.height = m.h + 'px'; m.el.style.top = (31 - m.h) + 'px';
+      m.el.style.background = 'var(--accent)'; m.el.style.opacity = a; return true;
+    });
+    if (tr) this.marks.forEach(m => m.age = Math.max(m.age, 1.0));
+    setGlyph(this.glyph, ph.outcome, done);
+  }
+});
+
+// 3. Reservoir
+concepts.push({
+  name: 'Reservoir', w: 220, h: 48,
+  pitch: 'The bar is a little glass of voice: it fills with your level; eye-stalks peek over the rim.',
+  build(bar) {
+    bar.innerHTML = `<div class="abs fill" style="left:0;right:0;bottom:0;background:var(--accent);opacity:.26;transition:height 120ms"></div>
+      <svg class="abs surf" width="220" height="10" style="left:0;transition:top 120ms"><path fill="none" stroke="var(--accent)" stroke-width="1.5"/></svg>
+      <div class="abs band" style="top:0;bottom:0;width:26px;background:var(--fg);opacity:0"></div>
+      <svg class="abs" width="40" height="22" viewBox="0 0 80 44" style="left:12px;top:3px">
+        <path d="M30 44 C28 30 22 20 14 14" fill="none" stroke="${CRIMSON}" stroke-width="5" stroke-linecap="round"/>
+        <path d="M46 44 C48 30 54 20 62 14" fill="none" stroke="${CRIMSON}" stroke-width="5" stroke-linecap="round"/>
+        <circle cx="13" cy="12" r="8" fill="${CRIMSON_HI}"/><circle cx="63" cy="12" r="8" fill="${CRIMSON_HI}"/>
+        <circle cx="15" cy="10" r="2.5" fill="#ffd6db"/><circle cx="65" cy="10" r="2.5" fill="#ffd6db"/></svg>
+      ${[0,1,2,3,4].map(i => `<div class="b cut" style="left:${92 + i*8}px;width:4px;background:var(--fg)"></div>`).join('')}
+      ${glyphHTML()}`;
+    this.fill = bar.querySelector('.fill'); this.surf = bar.querySelector('.surf'); this.path = this.surf.querySelector('path');
+    this.band = bar.querySelector('.band'); this.cuts = [...bar.querySelectorAll('.cut')];
+    this.glyph = bar.querySelector('.glyph'); this.glyph.style.left = '80px'; this.glyph.style.top = '15px';
+  },
+  update(ph, now) {
+    const rec = ph.st === 'recording', tr = ph.st === 'transcribing', done = ph.st === 'done';
+    let h = rec ? 4 + 30 * smooth : tr ? 23 : done ? (ph.outcome === 'typed' ? 46 : 2) : 0;
+    this.fill.style.height = h + 'px';
+    this.surf.style.top = (46 - h - 5) + 'px'; this.surf.style.opacity = h > 1 ? 1 : 0;
+    const amp = rec ? 2 * smooth : tr ? 0.3 : 0;
+    let d = 'M0 5';
+    for (let x = 0; x <= 220; x += 6) d += ` L${x} ${5 + amp * Math.sin(x / 14 + now * 6) + amp * 0.6 * Math.sin(x / 7 - now * 4)}`;
+    this.path.setAttribute('d', d);
+    this.band.style.opacity = tr ? 0.12 : 0; this.band.style.left = (-30 + ((ph.p % 0.7) / 0.7) * 250) + 'px';
+    const logo = [10, 22, 30, 18, 8];
+    this.cuts.forEach((c, i) => { const s = rec ? 0.5 + 0.5 * lvAt(i * 3, 15) : tr ? 0.5 : 0;
+      const hh = logo[i] * s; c.style.height = hh + 'px'; c.style.top = (23 - hh / 2) + 'px'; c.style.opacity = rec || tr ? 0.9 : 0; });
+    setGlyph(this.glyph, ph.outcome, done);
+  }
+});
+
+// 4. Feelers
+concepts.push({
+  name: 'Feelers', w: 204, h: 48,
+  pitch: 'An abstract slug face: eye-stalks extend while you talk, glance at “Thinking” dots, blink once when typed.',
+  build(bar) {
+    bar.innerHTML = `<svg class="abs face" width="44" height="40" viewBox="0 0 88 80" style="left:12px;top:4px;overflow:visible">
+        <g class="st" style="transition:transform 200ms cubic-bezier(.3,1.3,.5,1)">
+          <path class="s1" d="M34 80 C32 60 26 44 18 34" fill="none" stroke="${CRIMSON}" stroke-width="6" stroke-linecap="round"/>
+          <path class="s2" d="M54 80 C56 60 62 44 70 34" fill="none" stroke="${CRIMSON}" stroke-width="6" stroke-linecap="round"/>
+          <g class="eye1" style="transition:transform 160ms;transform-origin:17px 31px"><circle cx="17" cy="31" r="11" fill="${CRIMSON_HI}"/><circle class="hl" cx="20" cy="27" r="3.5" fill="#ffd6db"/></g>
+          <g class="eye2" style="transition:transform 160ms;transform-origin:71px 31px"><circle cx="71" cy="31" r="11" fill="${CRIMSON_HI}"/><circle class="hl" cx="74" cy="27" r="3.5" fill="#ffd6db"/></g>
+        </g></svg>
+      ${[0,1,2,3,4].map(i => `<div class="b wv" style="left:${66 + i*7}px;width:3px"></div>`).join('')}
+      ${[0,1,2].map(i => `<div class="abs dot" style="left:${70 + i*9}px;top:21px;width:5px;height:5px;border-radius:3px;background:var(--accent);opacity:0;transition:opacity 90ms"></div>`).join('')}
+      <div class="abs label" style="left:112px;top:15px;font-size:11.5px;color:var(--muted2);transition:opacity 100ms"></div>
+      ${glyphHTML()}`;
+    this.st = bar.querySelector('.st'); this.e1 = bar.querySelector('.eye1'); this.e2 = bar.querySelector('.eye2');
+    this.wv = [...bar.querySelectorAll('.wv')]; this.dots = [...bar.querySelectorAll('.dot')]; this.label = bar.querySelector('.label');
+    this.glyph = bar.querySelector('.glyph'); this.glyph.style.left = '112px'; this.glyph.style.top = '15px';
+  },
+  update(ph, now) {
+    const rec = ph.st === 'recording', tr = ph.st === 'transcribing', done = ph.st === 'done';
+    this.st.style.transform = `translateY(${rec ? -8 * smooth : 0}px)`;
+    const blink = done && ph.outcome === 'typed' && ph.p > 0.05 && ph.p < 0.2;
+    const eyeT = (dx) => blink ? 'scaleY(.12)' : tr ? `translate(${dx}px,0)` : (done && ph.outcome === 'failed') ? 'scale(1.15)' : 'none';
+    this.e1.style.transform = eyeT(8); this.e2.style.transform = eyeT(-4);
+    this.wv.forEach((b, i) => { const l = lvAt(i * 3, 15); const h = rec ? 3 + 22 * l : 0;
+      b.style.height = h + 'px'; b.style.top = (23 - h / 2) + 'px'; b.style.background = barColor(l); b.style.opacity = rec ? 1 : 0; });
+    this.dots.forEach((d, i) => d.style.opacity = tr ? (Math.floor(ph.p / 0.18) % 3 === i ? 1 : 0.25) : 0);
+    this.label.textContent = rec ? 'Listening' : tr ? 'Thinking' : '';
+    this.label.style.opacity = rec || tr ? 1 : 0;
+    setGlyph(this.glyph, ph.outcome, done);
+  }
+});
+
+// 5. Seal
+concepts.push({
+  name: 'Seal', w: 240, h: 44,
+  pitch: 'A precise instrument: the logo as a seal in the centre, with mirrored meters lighting outward.',
+  build(bar) {
+    bar.innerHTML = `<div class="abs ring" style="left:101px;top:3px;width:36px;height:36px;border-radius:50%;border:1.5px solid var(--accent);opacity:0;transition:opacity 120ms;box-sizing:border-box"></div>
+      <div class="abs seal" style="left:105px;top:6px;transition:opacity 100ms, transform 160ms">${slugSVG(30)}</div>
+      ${Array.from({length:9}, (_, i) => `<div class="b L" style="left:${88 - i*9}px;width:4px;height:14px;top:14px"></div>`).join('')}
+      ${Array.from({length:9}, (_, i) => `<div class="b R" style="left:${146 + i*9}px;width:4px;height:14px;top:14px"></div>`).join('')}
+      ${glyphHTML()}`;
+    this.L = [...bar.querySelectorAll('.L')]; this.R = [...bar.querySelectorAll('.R')]; this.ring = bar.querySelector('.ring');
+    this.seal = bar.querySelector('.seal'); this.peak = 0; this.peakT = 0;
+    this.glyph = bar.querySelector('.glyph'); this.glyph.style.left = '86px'; this.glyph.style.top = '13px';
+  },
+  update(ph, now) {
+    const rec = ph.st === 'recording', tr = ph.st === 'transcribing', done = ph.st === 'done';
+    const lit = rec ? Math.round(smooth * 9) : 0;
+    if (lit >= this.peak || now - this.peakT > 0.18) { this.peak = lit; this.peakT = now; }
+    const sweep = tr ? 8 - Math.floor((ph.p % 0.45) / 0.45 * 9) : -1;
+    [this.L, this.R].forEach(bank => bank.forEach((s, i) => {
+      let c = 'var(--muted)', o = rec || tr ? 0.55 : 0;
+      if (rec && i < lit) { c = 'var(--accent)'; o = 1; }
+      if (rec && i === this.peak - 1) { c = 'var(--accent)'; o = 1; }
+      if (tr && (i === sweep || i === sweep + 1)) { c = 'var(--accent)'; o = 1; }
+      if (done) o = ph.outcome === 'typed' && ph.p < 0.15 ? 0.35 : 0;
+      s.style.background = c; s.style.opacity = o;
+    }));
+    this.ring.style.opacity = (rec && smooth > 0.08) ? 1 : tr ? 0.4 + 0.4 * Math.sin(now * 8) : 0;
+    this.seal.style.opacity = done ? 0 : 1;
+    setGlyph(this.glyph, ph.outcome, done);
+  }
+});
+
+/* ---------- mount ---------- */
+const root = document.getElementById('concepts');
+const instances = [];
+concepts.forEach((c, idx) => {
+  const sec = document.createElement('div'); sec.className = 'concept';
+  sec.innerHTML = `<h3>${idx + 1}. ${c.name}${c.rec ? '<span class="rec">Astra’s pick</span>' : ''}</h3><p>${c.pitch}</p>
+    <div class="stage"><div class="state"></div>
+      <div class="big slot"></div><div class="slot small"></div><div class="size">${c.w} × ${c.h} px · shown at 2× and actual size</div></div>`;
+  root.appendChild(sec);
+  [sec.querySelector('.big'), sec.querySelector('.small')].forEach(slot => {
+    const inst = Object.create(c);
+    const bar = document.createElement('div'); bar.className = 'bar';
+    bar.style.width = c.w + 'px'; bar.style.height = c.h + 'px';
+    slot.appendChild(bar); inst.build(bar); inst.barEl = bar; inst.stage = sec.querySelector('.stage');
+    inst.stateEl = sec.querySelector('.state'); instances.push(inst);
+  });
+});
+
+function applyTheme() {
+  const t = THEMES[theme];
+  document.querySelectorAll('.stage').forEach(s => {
+    for (const k of ['bg','fg','accent','muted','muted2','border','red']) s.style.setProperty('--' + k, t[k]);
+    s.style.background = t.desk;
+  });
+}
+applyTheme();
+
+document.querySelectorAll('[data-theme]').forEach(b => b.onclick = () => {
+  theme = b.dataset.theme; document.querySelectorAll('[data-theme]').forEach(x => x.classList.toggle('on', x === b)); applyTheme(); });
+document.querySelectorAll('[data-pin]').forEach(b => b.onclick = () => {
+  pin = b.dataset.pin; document.querySelectorAll('[data-pin]').forEach(x => x.classList.toggle('on', x === b)); });
+
+for (let i = 0, t = 0.3; i < 60; i++, t += 0.03) {   // pre-warm the level history
+  smooth += (speech(t) - smooth) * 0.4; history.push(smooth); history.shift();
+}
+sustained = 0.6;
+let last = performance.now() / 1000, acc = 0;
+function frame() {
+  const now = performance.now() / 1000, dt = Math.min(0.05, now - last); last = now;
+  const ph = phase(now);
+  acc += dt;
+  while (acc > 0.03) {               // engine emits a level every 30 ms
+    acc -= 0.03;
+    rawLevel = ph.st === 'recording' ? speech(now) : 0;
+    smooth += (rawLevel - smooth) * (rawLevel > smooth ? 0.55 : 0.18);   // fast attack, slow release
+    history.push(smooth); history.shift();
+    sustained = Math.min(1, Math.max(0, sustained + (smooth > 0.08 ? 0.04 : -0.06)));
+  }
+  instances.forEach(inst => {
+    inst.barEl.classList.toggle('hidden', ph.st === 'hidden');
+    inst.update(ph, now, dt);
+    inst.stateEl.textContent = ph.st === 'done' ? 'done · ' + ph.outcome : ph.st;
+  });
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

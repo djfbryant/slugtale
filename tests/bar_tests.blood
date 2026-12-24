@@ -1,0 +1,263 @@
+namespace slugtale
+
+priv const T: u64 = 1_000_000_000
+priv const MS: u64 = 1_000_000
+
+priv fn state(s: State) -> EngineEvent { .StateChanged { state: s } }
+
+/// Ticks every 16 ms from `from` for `ms` milliseconds; returns the time reached.
+priv fn advance(mut m: BarModel, from: u64, ms: u64) -> u64 {
+    let now = from
+    while now < from + ms * MS {
+        now += std.num.min<u64>(16 * MS, from + ms * MS - now)
+        m.tick(now)
+    }
+    now
+}
+
+/// Records for `ms` milliseconds, hearing `level` every 30 ms.
+priv fn speak(mut m: BarModel, from: u64, ms: u64, level: f32) -> u64 {
+    let now = from
+    while now < from + ms * MS {
+        m.apply(.Level { level }, now)
+        now = advance(mut m, now, 30)
+    }
+    now
+}
+
+priv fn recording() -> BarModel {
+    let m = BarModel.new()
+    m.apply(state(.Recording), T)
+    m
+}
+
+/// A vial that recorded for a second and then got `event`, and the time of the event.
+priv fn ended(event: EngineEvent) -> (BarModel, u64) {
+    let m = recording()
+    let now = speak(mut m, T, 1000, 0.6)
+    m.apply(state(.Transcribing), now)
+    let now = advance(mut m, now, 500)
+    m.apply(event, now)
+    m.apply(state(.Idle), now)
+    (m, now)
+}
+
+priv fn shapes(m: BarModel) -> Vec<Shape> { vial_shapes(m.frame(), Palette.blood()) }
+
+priv fn has_line_of_width(m: BarModel, wanted: f32) -> bool {
+    let all = shapes(m)
+    for i in 0..all.len() {
+        if all[i] is .Line { width, .. } {
+            if width == wanted { return true }
+        }
+    }
+    false
+}
+
+priv fn has_fill(m: BarModel, wanted: u32) -> bool {
+    let all = shapes(m)
+    for i in 0..all.len() {
+        if all[i] is .Fill { rgb, .. } {
+            if rgb == wanted { return true }
+        }
+    }
+    false
+}
+
+/// The label's words and ink.
+priv fn printed(m: BarModel) -> (str, u32) {
+    let all = shapes(m)
+    for i in 0..all.len() {
+        if all[i] is .Text { text, rgb, .. } { return (text.clone(), rgb) }
+    }
+    ("", 0)
+}
+
+test "the bar is hidden until recording starts, then rises into place" {
+    let m = BarModel.new()
+    assert !m.visible()
+    m.apply(state(.Recording), T)
+    assert m.visible()
+    assert m.presence() == (0.0f32, DROP)
+    let now = advance(mut m, T, 100)
+    let (alpha, drop) = m.presence()
+    assert alpha > 0.0f32 && drop < DROP
+    // The overshoot carries it above its place for a moment.
+    let highest = drop
+    while now < T + 310 * MS {
+        now = advance(mut m, now, 16)
+        let (_, drop) = m.presence()
+        highest = std.f32.min(highest, drop)
+    }
+    assert highest < -0.3f32
+    assert m.presence() == (1.0f32, 0.0f32)
+}
+
+test "the fill follows the voice level, overshooting like a spring" {
+    let m = recording()
+    assert m.fill == 4.0f32
+    m.apply(.Level { level: 1.0 }, T)
+    let now = T
+    let peak = m.fill
+    for _ in 0..60 {
+        now = advance(mut m, now, 16)
+        peak = std.f32.max(peak, m.fill)
+    }
+    // Loud is 5 + 21 points; it sloshes past and settles there.
+    assert peak > 26.5f32
+    let _ = advance(mut m, now, 1000)
+    assert std.f32.abs(m.fill - 26.0f32) < 0.2f32
+    m.apply(.Level { level: 0.0 }, now + 1000 * MS)
+    let _ = advance(mut m, now + 1000 * MS, 1500)
+    assert std.f32.abs(m.fill - 5.0f32) < 0.2f32
+}
+
+test "the surface is higher for a louder voice" {
+    let quiet = recording()
+    let _ = speak(mut quiet, T, 1000, 0.2)
+    let loud = recording()
+    let _ = speak(mut loud, T, 1000, 0.9)
+    assert surface(loud.frame(), 100.0) < surface(quiet.frame(), 100.0) - 8.0f32
+}
+
+test "bubbles rise only while there is a voice" {
+    let m = recording()
+    let now = speak(mut m, T, 1000, 0.8)
+    assert m.frame().voiced && has_fill(m, BUBBLE_CORE)
+    assert m.lift > 0.9f32
+    let now = speak(mut m, now, 500, 0.02)
+    assert !m.frame().voiced && !has_fill(m, BUBBLE_CORE)
+    m.apply(state(.Transcribing), now)
+    let _ = advance(mut m, now, 200)
+    assert !has_fill(m, BUBBLE_CORE)
+}
+
+test "the label counts the recording's time" {
+    let m = recording()
+    assert printed(m).0 == "0:00"
+    let _ = advance(mut m, T, 7_200)
+    assert printed(m).0 == "0:07"
+    let _ = advance(mut m, T + 7_200 * MS, 60_000)
+    assert printed(m).0 == "1:07"
+}
+
+test "stopping analyses, and tail levels change nothing" {
+    let m = recording()
+    m.apply(state(.Transcribing), T)
+    m.apply(.Level { level: 0.9 }, T)
+    assert m.level == 0.0f32
+    let _ = advance(mut m, T, 1000)
+    assert printed(m).0 == "ANALYSING"
+    assert std.f32.abs(m.fill - 15.0f32) < 0.3f32
+}
+
+test "a transcript fills to the brim, then the bar leaves and hides" {
+    let (m, at) = ended(.Transcript { text: "hi" })
+    assert printed(m).0 == "TYPED"
+    let now = advance(mut m, at, 600)
+    // The bore is 28 points high.
+    assert m.fill > 28.0f32
+    let now = advance(mut m, now, 399)
+    assert m.leaving_ns is .None
+    let now = advance(mut m, now, 80)
+    let (alpha, drop) = m.presence()
+    assert m.visible() && alpha < 1.0f32 && drop > 0.0f32
+    let _ = advance(mut m, now, 150)
+    assert !m.visible()
+}
+
+test "a skipped recording drains" {
+    let (m, at) = ended(.Skipped { reason: "too short" })
+    assert printed(m) == ("NO SPEECH", Palette.blood().background)
+    assert m.fill > 5.0f32
+    let _ = advance(mut m, at, 900)
+    assert m.visible() && std.f32.abs(m.fill) < 0.3f32
+    assert !has_line_of_width(m, 1.2)
+}
+
+test "a failure drains, cracks the glass and prints a red label" {
+    let (m, at) = ended(.Failed { message: "wtype exited with 1" })
+    assert printed(m) == ("FAILED", LABEL_INK_FAILED)
+    assert has_line_of_width(m, 1.2) && has_fill(m, LABEL_PAPER_FAILED)
+    let _ = advance(mut m, at, 900)
+    assert std.f32.abs(m.fill) < 0.3f32
+    let _ = advance(mut m, at + 900 * MS, 300)
+    assert !m.visible()
+}
+
+test "a delivery that fails replaces Typed" {
+    let (m, at) = ended(.Transcript { text: "hi" })
+    m.apply(.Failed { message: "wtype exited with 1" }, at + 100 * MS)
+    assert m.frame().state == VialState.Failed
+    assert m.phase == BarPhase.Flash { outcome: .Failed, since_ns: at + 100 * MS }
+}
+
+test "a failed capture is not overwritten by the skip that follows it" {
+    let m = recording()
+    m.apply(.Failed { message: "no mic" }, T)
+    m.apply(.Skipped { reason: "too short" }, T)
+    m.apply(state(.Idle), T)
+    assert m.frame().state == VialState.Failed
+}
+
+test "idle with nothing to report leaves at once" {
+    let m = recording()
+    let now = advance(mut m, T, 500)
+    m.apply(state(.Idle), now)
+    assert m.visible()
+    let _ = advance(mut m, now, 200)
+    assert !m.visible()
+}
+
+test "a new recording cuts a flash short, even on its way out" {
+    let (m, at) = ended(.Transcript { text: "hi" })
+    let now = advance(mut m, at, 1_050)
+    assert m.leaving_ns is .Some(_)
+    m.apply(state(.Recording), now)
+    assert m.frame().state == VialState.Recording && m.leaving_ns is .None
+    let _ = advance(mut m, now, 3_000)
+    assert m.presence() == (1.0f32, 0.0f32)
+}
+
+test "the UI model keeps the state and last transcript for the settings window" {
+    let m = UiModel.new(Palette.blood(), ModelInfo { file: "m.gguf", bytes: 1_048_576, backend: "vulkan" })
+    m.event(state(.Transcribing), T)
+    assert m.state == State.Transcribing
+    m.event(.Transcript { text: "hello there" }, T)
+    m.event(state(.Idle), T)
+    assert m.last_transcript == "hello there"
+    m.event(.Skipped { reason: "no speech" }, T)
+    assert m.last_transcript == "hello there"
+}
+
+test "asking for settings again bumps the window so it takes focus" {
+    let m = UiModel.new(Palette.blood(), ModelInfo { file: "m.gguf", bytes: 1, backend: "cpu" })
+    m.open_settings()
+    assert m.settings_open && m.settings_generation == 0
+    m.open_settings()
+    assert m.settings_open && m.settings_generation == 1
+}
+
+test "a bar that could not open is tried again later or at the next recording" {
+    let m = UiModel.new(Palette.blood(), ModelInfo { file: "m.gguf", bytes: 1, backend: "cpu" })
+    m.bar_failed(T + 10)
+    m.retry_bar(T + 9)
+    assert m.bar_down
+    m.retry_bar(T + 10)
+    assert !m.bar_down
+    m.bar_failed(T + 10)
+    m.event(state(.Idle), T)
+    assert m.bar_down
+    m.event(state(.Recording), T)
+    assert !m.bar_down
+}
+
+test "long text is shortened and wrapped on character boundaries" {
+    assert shorten("short", 10) == "short"
+    assert shorten("abcdefghij", 5) == "abcd…"
+    assert shorten("ééééééé", 4) == "ééé…"
+    let lines = wrap_words("one two three four", 9)
+    assert lines.len() == 2 && lines[0] == "one two" && lines[1] == "three…" || lines.len() == 3
+    assert model_line(729_574_912) == "695 MB · verified"
+    assert backend_label("vulkan1") == "Vulkan (GPU)" && backend_label("cpu") == "CPU"
+}

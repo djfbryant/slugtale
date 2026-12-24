@@ -1,0 +1,92 @@
+/// The daemon's socket protocol: one command per connection, a line each way.
+namespace slugtale
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Command {
+    Start,
+    Stop,
+    Toggle,
+    Status,
+}
+
+pub fn Command.wire(c: Command) -> str {
+    match c {
+        .Start => "start",
+        .Stop => "stop",
+        .Toggle => "toggle",
+        .Status => "status",
+    }
+}
+
+/// Requests for the daemon's UI rather than its engine.
+@derive(std.Eq, std.Show, Copy)
+pub enum UiCommand {
+    Settings,
+    ReloadTheme,
+}
+
+pub fn UiCommand.wire(c: UiCommand) -> str {
+    match c {
+        .Settings => "settings",
+        .ReloadTheme => "reload-theme",
+    }
+}
+
+pub fn parse_ui_command(line: str) -> Option<UiCommand> {
+    let word: str = line.trim()
+    if word == "settings" { return .Some(.Settings) }
+    if word == "reload-theme" { return .Some(.ReloadTheme) }
+    .None
+}
+
+/// Reads a request line. Surrounding whitespace, including the newline, is ignored.
+pub fn parse_command(line: str) -> Option<Command> {
+    let word: str = line.trim()
+    if word == "start" { return .Some(.Start) }
+    if word == "stop" { return .Some(.Stop) }
+    if word == "toggle" { return .Some(.Toggle) }
+    if word == "status" { return .Some(.Status) }
+    .None
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum State {
+    Idle,
+    Recording,
+    Transcribing,
+}
+
+pub fn State.name(s: State) -> str {
+    match s {
+        .Idle => "idle",
+        .Recording => "recording",
+        .Transcribing => "transcribing",
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub enum Reply {
+    /// The command changed the state to `state`.
+    Accepted { state: State },
+    /// The command does not apply now.
+    Ignored { reason: str },
+    Status { state: State },
+    /// A UI request was passed on.
+    Done { what: str },
+    Refused { reason: str },
+}
+
+pub fn Reply.line(r: Reply) -> str {
+    match r {
+        .Accepted { state } => "ok ${state.name()}",
+        .Ignored { reason } => "ignored: $reason",
+        .Status { state } => state.name(),
+        .Done { what } => "ok $what",
+        .Refused { reason } => "error: $reason",
+    }
+}
+
+/// Whether a reply line means the client should exit nonzero.
+pub fn is_error_reply(line: str) -> bool {
+    line.starts_with("error:") || line.trim() == ""
+}

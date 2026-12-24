@@ -1,0 +1,81 @@
+namespace slugtale
+
+priv layer SentOutput(sink: std.sync.Channel<str>): Output {
+    fn deliver(text: str) fails { SideEffectError } { let _ = sink.send(text.clone()) }
+}
+
+priv layer NoNotifier: Notifier {
+    fn notify(message: str) { () }
+}
+
+priv layer StateEvents(sink: std.sync.Channel<str>): Events {
+    fn publish(event: EngineEvent) {
+        if event is .StateChanged { state } { let _ = sink.send(state.name()) }
+    }
+}
+
+priv fn fake_mic(capture: std.sync.Channel<CaptureControl>, inbox: std.sync.Channel<Input>) {
+    let samples: Vec<f32> = Vec.filled(16000, 0.1f32)
+    provide { FileMic(samples.clone()) } { capture_loop(capture, inbox) }
+}
+
+priv fn fake_model(jobs: std.sync.Channel<Vec<f32>>, inbox: std.sync.Channel<Input>) {
+    provide { FakeTranscriber("  hello world") } { transcribe_loop(jobs, inbox) }
+}
+
+priv fn fake_engine_task(
+    typed: std.sync.Channel<str>,
+    states: std.sync.Channel<str>,
+    inbox: std.sync.Channel<Input>,
+    replies: std.sync.Channel<Reply>,
+    capture: std.sync.Channel<CaptureControl>,
+    jobs: std.sync.Channel<Vec<f32>>,
+) {
+    provide { SentOutput(typed), NoNotifier, StateEvents(states) } {
+        engine_loop(inbox, replies, capture, jobs)
+    }
+}
+
+priv fn next(ch: std.sync.Channel<str>) -> str {
+    match ch.recv_timeout(5_000_000_000) {
+        .Ok(text) => text.clone(),
+        .Err(_) => "nothing arrived",
+    }
+}
+
+priv fn ask(command: Command, inbox: std.sync.Channel<Input>, replies: std.sync.Channel<Reply>) -> str {
+    let _ = inbox.send(.Command { command })
+    match replies.recv_timeout(5_000_000_000) {
+        .Ok(reply) => reply.line(),
+        .Err(_) => "nothing arrived",
+    }
+}
+
+test "start, audio, stop: the typer receives the transcript" {
+    let Channels { inbox, replies, capture, jobs } = Channels.new()
+    let typed = std.sync.Channel.new<str>(0)
+    let states = std.sync.Channel.new<str>(0)
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let mic = fork { fake_mic(capture, inbox) }
+            let model = fork { fake_model(jobs, inbox) }
+            let engine = fork { fake_engine_task(typed, states, inbox, replies, capture, jobs) }
+            // Twice: the tasks must be ready for the next recording.
+            for _round in 0..2u64 {
+                assert ask(.Start, inbox, replies) == "ok recording"
+                assert ask(.Stop, inbox, replies) == "ok transcribing"
+                assert next(typed) == "hello world (16000 samples)"
+                assert next(states) == "recording"
+                assert next(states) == "transcribing"
+                assert next(states) == "idle"
+            }
+            let _ = inbox.send(.Shutdown)
+            std.tasks.Task.join_ok(move engine)
+            std.tasks.Task.join_ok(move mic)
+            std.tasks.Task.join_ok(move model)
+        }
+    }
+    Channels { inbox, replies, capture, jobs }.release()
+    std.sync.Channel.release(move typed)
+    std.sync.Channel.release(move states)
+}

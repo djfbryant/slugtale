@@ -1,0 +1,228 @@
+/// The real program: the parts that need the model and the native library.
+namespace slugtale
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Signals } {
+    cli.run_as<Cli>("slugtale", "0.1.0") { command =>
+        match move command {
+            .Daemon { model, audio_file, dry_run, no_ui, no_tray } => provide { Native, std.tasks.PoolTasks, ui.WindowHost, BarPlacement, TrayBus } {
+                daemon(model_path(model, parakeet_spec()), move audio_file, dry_run, no_ui, no_tray)
+            },
+            other => provide { Native } { run_command(other, parakeet_spec(), parakeet_engine) },
+        }
+    }
+}
+
+/// Loads Parakeet from `path` and transcribes `samples` with it.
+priv fn parakeet_engine(path: str, samples: [f32]) -> u8 needs { Native, std.sys.Clock, std.sys.Stdio } {
+    let start = std.sys.Clock.now()
+    try {
+        provide { Parakeet(path) } {
+            transcribe_samples(samples, std.sys.Clock.now() - start)
+        }
+    } catch {
+        e => complain(e.message()),
+    }
+}
+
+/// Runs one second of silence through the model and drops the result, so the first real
+/// utterance does not pay for the Vulkan shader pipelines.
+priv fn warm_up() needs { Transcriber, std.sys.Clock, std.sys.Stdio } {
+    let start = std.sys.Clock.now()
+    let silence: Vec<f32> = Vec.filled(16_000, 0.0f32)
+    try { let _ = Transcriber.transcribe(silence.view_of())? } catch {
+        e => std.sys.Stdio.eprintln("slugtale: warm-up: ${e.message()}"),
+    }
+    std.sys.Stdio.eprintln("slugtale: warm-up ${(std.sys.Clock.now() - start) / 1_000_000} ms")
+}
+
+/// How loading the model went.
+struct Loaded {
+    /// Empty when it worked.
+    error: str,
+    backend: str,
+}
+
+/// Owns the model: loads and warms it, reports on `ready`, then serves jobs.
+priv fn parakeet_task(
+    path: str,
+    ready: std.sync.Channel<Loaded>,
+    jobs: std.sync.Channel<Vec<f32>>,
+    inbox: std.sync.Channel<Input>,
+)
+needs { Native, std.sys.Clock, std.sys.Stdio }
+{
+    try {
+        provide { Parakeet(path) } {
+            warm_up()
+            let _ = ready.send(Loaded { error: "", backend: Transcriber.backend() })
+            transcribe_loop(jobs, inbox)
+        }
+    } catch {
+        e => { let _ = ready.send(Loaded { error: e.message(), backend: "" }) },
+    }
+}
+
+priv fn mic_task(
+    file: Option<Vec<f32>>,
+    capture: std.sync.Channel<CaptureControl>,
+    inbox: std.sync.Channel<Input>,
+)
+needs { std.sys.Process, std.sys.Clock, std.sys.Stdio }
+{
+    match file {
+        .Some(samples) => provide { FileMic(samples.clone()) } { capture_loop(capture, inbox) },
+        .None => provide { PwRecordMic } { capture_loop(capture, inbox) },
+    }
+}
+
+priv fn engine_task(
+    dry_run: bool,
+    inbox: std.sync.Channel<Input>,
+    replies: std.sync.Channel<Reply>,
+    capture: std.sync.Channel<CaptureControl>,
+    jobs: std.sync.Channel<Vec<f32>>,
+    live: bool,
+    events: std.sync.Channel<UiEvent>,
+    wake: std.os.Fd,
+)
+needs { std.sys.Process, std.sys.Stdio, std.sys.Net }
+{
+    if dry_run {
+        provide { DryRunOutput, LogNotifier, UiEvents(live, events, wake) } { engine_loop(inbox, replies, capture, jobs) }
+    } else {
+        provide { WaylandOutput, DesktopNotifier, UiEvents(live, events, wake) } { engine_loop(inbox, replies, capture, jobs) }
+    }
+}
+
+priv fn pipe_pair() -> (std.os.Fd, std.os.Fd) needs { std.sys.Unix } fails { DaemonError } {
+    try { std.sys.Unix.pair_nonblocking()? } catch {
+        std.sys.IoError { kind, .. } => fail DaemonError { message: "cannot make a pipe: ${kind.message()}" },
+    }
+}
+
+priv fn daemon(path: str, move audio_file: Option<str>, dry_run: bool, no_ui: bool, no_tray: bool) -> u8
+needs { Native, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Signals, ui.WindowHost, BarPlacement, TrayBus }
+{
+    try {
+        let socket = socket_path()?
+        claim_socket(socket)?
+        let file: Option<Vec<f32>> = match move audio_file {
+            .Some(f) => .Some(try { read_samples(f)? } catch {
+                CommandError { message } => fail DaemonError { message },
+            }),
+            .None => .None,
+        }
+        try { check_model(parakeet_spec(), path)? } catch {
+            e => fail DaemonError { message: e.message() },
+        }
+        // Before any thread exists, so every thread inherits the blocked signals.
+        let signals = try { std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])? } catch {
+            std.sys.IoError { kind, .. } => fail DaemonError { message: "cannot watch signals: ${kind.message()}" },
+        }
+        defer {
+            try { std.sys.Signals.close(move signals)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("slugtale: signal close failed") }
+        }
+        let (engine_wake, engine_woken) = pipe_pair()?
+        defer {
+            std.sys.Net.close_quiet(move engine_wake)
+            std.sys.Net.close_quiet(move engine_woken)
+        }
+        let (socket_wake, socket_woken) = pipe_pair()?
+        defer {
+            std.sys.Net.close_quiet(move socket_wake)
+            std.sys.Net.close_quiet(move socket_woken)
+        }
+        let (control, served) = pipe_pair()?
+        defer {
+            std.sys.Net.close_quiet(move control)
+            std.sys.Net.close_quiet(move served)
+        }
+        let (tray_wake, tray_woken) = pipe_pair()?
+        defer {
+            std.sys.Net.close_quiet(move tray_wake)
+            std.sys.Net.close_quiet(move tray_woken)
+        }
+        let requests = std.sync.Channel.new<Request>(0)
+        let Channels { inbox, replies, capture, jobs } = Channels.new()
+        let events = std.sync.Channel.new<UiEvent>(0)
+        let ready = std.sync.Channel.new<Loaded>(1)
+        let failure: str = scope {
+            let speech = fork { parakeet_task(path, ready, jobs, inbox) }
+            let loaded: Loaded = try { ready.recv()? } catch {
+                std.sync.ChannelClosed {} => Loaded { error: "the model task ended", backend: "" },
+            }
+            if loaded.error != "" {
+                std.tasks.Task.join_ok(move speech)
+                loaded.error.clone()
+            } else {
+                // The window is opened here, before the engine starts, so it knows whether there
+                // is anyone to tell.
+                let runner = ui.app.Runner.open<WindowKey, UiMsg>()
+                defer runner.close()
+                let theme = theme_path(std.sys.Env.var("HOME") ?? "")
+                let spec = parakeet_spec()
+                let model = UiModel.new(load_theme(theme), ModelInfo {
+                    file: spec.file_name.clone(),
+                    bytes: spec.len,
+                    backend: loaded.backend.clone(),
+                })
+                if !no_ui { model.label_font = bold_mono_font() }
+                let live = !no_ui && open_ui(mut runner, model)
+                if !no_ui && !live {
+                    std.sys.Stdio.eprintln("slugtale: no window could be opened; running without a UI")
+                }
+                // Without a session bus there is nothing to connect to, and libdbus would try to
+                // start one.
+                let bus = (std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") ?? "") != ""
+                    || (std.sys.Env.var("XDG_RUNTIME_DIR") ?? "") != ""
+                let tray = if no_tray || !bus { Tray {} } else {
+                    Tray.open(std.sys.Env.var("HOME") ?? "", live)
+                }
+                defer tray.close()
+                let listening = live || tray.handle != 0
+                let mic = fork { mic_task(file, capture, inbox) }
+                let engine = fork { engine_task(dry_run, inbox, replies, capture, jobs, listening, events, engine_wake) }
+                let failed: str = try {
+                    let listener = std.sys.Unix.listen_with_mode(socket, 8, 0o600)?
+                    defer {
+                        std.sys.Net.close_quiet(move listener)
+                        try { std.sys.Fs.remove(socket)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("slugtale: could not remove $socket") }
+                    }
+                    std.sys.Stdio.eprintln("slugtale: listening on $socket")
+                    let server = fork {
+                        serve(listener, served, requests, tray_woken, inbox, replies, live, events, socket_wake)
+                    }
+                    let stopped = live && run_ui(
+                        mut runner, move model, events, engine_woken, socket_woken, control, signals, theme,
+                        requests, tray_wake, mut tray,
+                    )
+                    // Without a UI, or should the UI stop by itself, dictation carries on.
+                    if !stopped {
+                        wait_for_stop(signals, control, mut tray, events, engine_woken, requests, tray_wake)
+                    }
+                    std.sys.Stdio.eprintln("slugtale: shutting down")
+                    try { std.sys.Net.send(control, std.bytes.of_str("."))? } catch { std.sys.IoError { .. } => () }
+                    std.tasks.Task.join_ok(move server)
+                    ""
+                } catch {
+                    std.sys.IoError { kind, .. } => "socket $socket: ${kind.message()}",
+                }
+                // Consume the signal, or closing the watcher would deliver it and kill us.
+                try { let _ = std.sys.Signals.try_recv(signals)? } catch { std.sys.IoError { .. } => () }
+                let _ = inbox.send(.Shutdown)
+                std.tasks.Task.join_ok(move engine)
+                std.tasks.Task.join_ok(move mic)
+                std.tasks.Task.join_ok(move speech)
+                failed
+            }
+        }
+        Channels { inbox, replies, capture, jobs }.release()
+        std.sync.Channel.close_drain(move events) { move item => let _ = item }
+        std.sync.Channel.release(move ready)
+        std.sync.Channel.close_drain(move requests) { move item => let _ = item }
+        if failure != "" { fail DaemonError { message: failure } }
+        0
+    } catch {
+        DaemonError { message } => complain(message),
+    }
+}

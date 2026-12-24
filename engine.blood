@@ -1,0 +1,209 @@
+/// The dictation state machine: Idle -> Recording -> Transcribing -> Idle. It is pure: it takes
+/// inputs and answers effects, which runtime.blood carries out.
+namespace slugtale
+
+/// The longest recording.
+pub const MAX_SAMPLES: u64 = 4_800_000 // 5 minutes at 16 kHz
+/// Anything shorter is a stray key tap.
+pub const MIN_SAMPLES: u64 = 4_800 // 0.3 s
+/// One voice-level reading covers this much audio.
+pub const LEVEL_CHUNK: u64 = 480 // 30 ms
+
+pub enum Input {
+    Command { command: Command },
+    Audio { samples: Vec<f32> },
+    /// The audio source has delivered everything it will. `error` names a failed capture.
+    CaptureEnded { error: Option<str> },
+    Transcribed { text: str },
+    TranscribeFailed { reason: str },
+    Shutdown,
+}
+
+/// What the engine tells the outside world; a UI draws from these.
+@derive(std.Eq, std.Show)
+pub enum EngineEvent {
+    StateChanged { state: State },
+    Level { level: f32 },
+    Transcript { text: str },
+    Skipped { reason: str },
+    Failed { message: str },
+}
+
+pub enum Effect {
+    StartCapture,
+    StopCapture,
+    Transcribe { samples: Vec<f32> },
+    Deliver { text: str },
+    Notify { message: str },
+    Publish { event: EngineEvent },
+}
+
+priv fn is_filler_word(word: str) -> bool {
+    match word {
+        "mm" | "mmm" | "mhm" | "hm" | "hmm" | "ah" | "uh" | "um" | "eh" | "oh" | "er" | "erm" | "uh-huh" => true,
+        // Nothing but punctuation.
+        "" => true,
+        _ => false,
+    }
+}
+
+/// True when every word is a hesitation sound, which Parakeet hears in a press with nobody
+/// speaking. Case and punctuation around a word do not matter.
+pub fn is_only_filler(text: str) -> bool {
+    let spaced: str = std.text.replace(text, "…", " ")
+    for word in std.text.split_whitespace(std.text.ascii_lower_str(spaced)) {
+        let bare: str = std.text.trim_bytes(word) { b => !std.text.is_ascii_alnum(b) }
+        if !is_filler_word(bare) { return false }
+    }
+    true
+}
+
+pub struct Engine {
+    state: State = State.Idle,
+    /// Recording has ended and the source is still handing over its last audio.
+    draining: bool = false,
+    samples: Vec<f32> = [],
+    metered: u64 = 0,
+    voiced: bool = false,
+}
+
+pub fn Engine.new() -> Engine {
+    Engine {}
+}
+
+priv fn Engine.enter(mut e: Engine, state: State, mut effects: Vec<Effect>) {
+    e.state = state
+    effects.push(.Publish { event: .StateChanged { state } })
+}
+
+priv fn Engine.start(mut e: Engine, mut effects: Vec<Effect>) -> Reply {
+    match e.state {
+        .Idle => {
+            e.samples.clear()
+            e.metered = 0
+            e.voiced = false
+            e.draining = false
+            e.enter(.Recording, mut effects)
+            effects.push(.StartCapture)
+            .Accepted { state: .Recording }
+        },
+        .Recording => .Ignored { reason: "already recording" },
+        .Transcribing => .Ignored { reason: "busy transcribing" },
+    }
+}
+
+/// Ends the recording; the audio still in flight arrives before CaptureEnded.
+priv fn Engine.finish(mut e: Engine, mut effects: Vec<Effect>) {
+    e.draining = true
+    e.enter(.Transcribing, mut effects)
+    effects.push(.StopCapture)
+}
+
+priv fn Engine.stop(mut e: Engine, mut effects: Vec<Effect>) -> Reply {
+    match e.state {
+        .Recording => {
+            e.finish(mut effects)
+            .Accepted { state: .Transcribing }
+        },
+        .Idle => .Ignored { reason: "not recording" },
+        .Transcribing => .Ignored { reason: "not recording" },
+    }
+}
+
+pub fn Engine.command(mut e: Engine, command: Command, mut effects: Vec<Effect>) -> Reply {
+    match command {
+        .Start => e.start(mut effects),
+        .Stop => e.stop(mut effects),
+        .Toggle => match e.state {
+            .Recording => e.stop(mut effects),
+            .Idle => e.start(mut effects),
+            .Transcribing => e.start(mut effects),
+        },
+        .Status => .Status { state: e.state },
+    }
+}
+
+/// Publishes a level for every whole chunk not yet measured, and for the tail when `all`.
+priv fn Engine.meter(mut e: Engine, all: bool, mut effects: Vec<Effect>) {
+    while e.metered < e.samples.len() {
+        let left = e.samples.len() - e.metered
+        if left < LEVEL_CHUNK && !all { break }
+        let end = e.metered + std.num.min(left, LEVEL_CHUNK)
+        let level = voice_level_from_rms(rms(e.samples.view_of()[e.metered..end]))
+        if is_voice_level(level) { e.voiced = true }
+        e.metered = end
+        effects.push(.Publish { event: .Level { level } })
+    }
+}
+
+priv fn Engine.audio(mut e: Engine, samples: [f32], mut effects: Vec<Effect>) {
+    if !(e.state == State.Recording || e.draining) { return }
+    let room = MAX_SAMPLES - e.samples.len()
+    for i in 0..std.num.min(samples.len(), room) {
+        e.samples.push(samples[i])
+    }
+    e.meter(false, mut effects)
+    if e.state == State.Recording && e.samples.len() >= MAX_SAMPLES {
+        e.finish(mut effects)
+    }
+}
+
+priv fn Engine.skip_reason(e: Engine) -> Option<str> {
+    if e.samples.len() < MIN_SAMPLES { return .Some("too short") }
+    if !e.voiced { return .Some("no speech") }
+    .None
+}
+
+priv fn Engine.capture_ended(mut e: Engine, error: Option<str>, mut effects: Vec<Effect>) {
+    // The source can also end by itself while we still think we are recording.
+    if !(e.state == State.Recording || e.draining) { return }
+    if error is .Some(message) {
+        effects.push(.Publish { event: .Failed { message: message.clone() } })
+        effects.push(.Notify { message: message.clone() })
+    }
+    e.meter(true, mut effects)
+    e.draining = false
+    match e.skip_reason() {
+        .Some(reason) => {
+            effects.push(.Publish { event: .Skipped { reason: reason.clone() } })
+            e.samples.clear()
+            e.enter(.Idle, mut effects)
+        },
+        .None => {
+            if e.state == State.Recording { e.enter(.Transcribing, mut effects) }
+            effects.push(.Transcribe { samples: std.mem.take(mut e.samples) })
+        },
+    }
+}
+
+/// Feeds one input to the machine, appending what must now happen. Only commands get a reply.
+pub fn Engine.handle(mut e: Engine, move input: Input, mut effects: Vec<Effect>) -> Option<Reply> {
+    match move input {
+        .Command { command } => return .Some(e.command(command, mut effects)),
+        .Audio { samples } => e.audio(samples.view_of(), mut effects),
+        .CaptureEnded { error } => e.capture_ended(error, mut effects),
+        .Transcribed { text } => {
+            if e.state != State.Transcribing { return .None }
+            let trimmed: str = text.trim().clone()
+            if trimmed == "" {
+                effects.push(.Publish { event: .Skipped { reason: "empty transcript" } })
+            } else if is_only_filler(trimmed) {
+                effects.push(.Publish { event: .Skipped { reason: "filler" } })
+            } else {
+                effects.push(.Publish { event: .Transcript { text: trimmed.clone() } })
+                effects.push(.Deliver { text: trimmed })
+            }
+            e.enter(.Idle, mut effects)
+        },
+        .TranscribeFailed { reason } => {
+            if e.state != State.Transcribing { return .None }
+            effects.push(.Publish { event: .Failed { message: reason.clone() } })
+            effects.push(.Notify { message: reason.clone() })
+            e.enter(.Idle, mut effects)
+        },
+        .Shutdown => {
+            if e.state == State.Recording { effects.push(.StopCapture) }
+        },
+    }
+    .None
+}

@@ -1,0 +1,81 @@
+namespace slugtale
+
+priv fn after(events: Vec<EngineEvent>) -> TrayModel {
+    let tray = TrayModel { has_ui: true }
+    for event in events {
+        tray.apply(event, 1_000)
+    }
+    tray
+}
+
+priv fn menu_line(view: TrayView) -> str {
+    let out = ""
+    for entry in view.menu {
+        let word: str = if entry.separator { "---" } else if entry.enabled { entry.label.clone() } else { "(${entry.label})" }
+        out = "$out$word|"
+    }
+    out
+}
+
+test "each state has its icon, tooltip and menu" {
+    let idle = after([]).view()
+    assert idle.icon == "slugtale"
+    assert idle.status == "Active"
+    assert idle.tooltip == "Slugtale · Idle"
+    assert menu_line(idle) == "Start dictation|Settings…|---|Quit Slugtale|"
+
+    let recording = after([.StateChanged { state: .Recording }]).view()
+    assert recording.icon == "slugtale-recording"
+    assert recording.tooltip == "Slugtale · Recording"
+    assert menu_line(recording) == "Stop dictation|Settings…|---|Quit Slugtale|"
+
+    let transcribing = after([.StateChanged { state: .Transcribing }]).view()
+    assert transcribing.icon == "slugtale-transcribing"
+    assert transcribing.tooltip == "Slugtale · Transcribing"
+    assert menu_line(transcribing) == "(Start dictation)|Settings…|---|Quit Slugtale|"
+}
+
+test "Settings is off without a UI" {
+    assert menu_line(TrayModel {}.view()) == "Start dictation|(Settings…)|---|Quit Slugtale|"
+}
+
+test "the tooltip carries the last transcript on one line, shortened" {
+    let short = after([.Transcript { text: "one\ntwo  three" }]).view()
+    assert short.tooltip == "Slugtale · Idle\nLast: one two three"
+
+    let long = ""
+    for _ in 0..30 {
+        long = "${long}héllo "
+    }
+    let view = after([.Transcript { text: long.clone() }]).view()
+    let prefix = "Slugtale · Idle\nLast: "
+    assert view.tooltip.starts_with(prefix)
+    assert view.tooltip.ends_with("…")
+    assert std.text.char_count(view.tooltip) - std.text.char_count(prefix) <= TOOLTIP_CHARS
+}
+
+test "a failure asks for attention for a while" {
+    let tray = after([.Failed { message: "boom" }, .StateChanged { state: .Idle }])
+    assert tray.view().status == "NeedsAttention"
+    tray.tick(1_000 + ATTENTION_NS - 1)
+    assert tray.view().status == "NeedsAttention"
+    tray.tick(1_000 + ATTENTION_NS)
+    assert tray.view().status == "Active"
+}
+
+test "a new recording ends the call for attention" {
+    let tray = after([.Failed { message: "boom" }, .StateChanged { state: .Recording }])
+    assert tray.view().status == "Active"
+}
+
+test "menu entries and a left click map to actions" {
+    let idle = after([])
+    assert idle.click(MENU_DICTATE) == .Some(.StartDictation)
+    assert idle.click(MENU_SETTINGS) == .Some(.OpenSettings)
+    assert idle.click(MENU_QUIT) == .Some(.Quit)
+    assert idle.click(MENU_SEPARATOR) is .None
+    assert idle.click(99) is .None
+    assert idle.activate() == TrayAction.OpenSettings
+    assert after([.StateChanged { state: .Recording }]).click(MENU_DICTATE) == .Some(.StopDictation)
+    assert after([.StateChanged { state: .Transcribing }]).click(MENU_DICTATE) is .None
+}

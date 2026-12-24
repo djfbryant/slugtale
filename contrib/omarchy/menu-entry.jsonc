@@ -1,0 +1,1 @@
+  "setup.default.dictation.slugtale": {"icon":"","label":"Slugtale","description":"Blood rewrite, local Parakeet","checked":"[[ \"$(omarchy-default-dictation)\" == \"slugtale\" ]]","action":"omarchy-default-dictation slugtale"},

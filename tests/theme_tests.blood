@@ -1,0 +1,53 @@
+namespace slugtale
+
+priv const LONGWAVE: str = "mode = \"dark\"\n\naccent = \"#ff6745\"\nselection = \"#345361\"\nmuted = \"#416068\"\n\nbackground = \"#07141b\"\ndark_background = \"#061116\"\nlighter_background = \"#10242b\"\n\nforeground = \"#ebf4ee\"\ndark_foreground = \"#a4bebb\"\nred = \"#ff6847\"\nyellow = \"#ffc972\"\ngreen = \"#84f3b4\"\n"
+
+test "a full theme file fills the palette" {
+    let p = parse_theme(LONGWAVE)
+    assert p.background == 0x07141b
+    assert p.surface == 0x10242b
+    assert p.foreground == 0xebf4ee
+    assert p.dim == 0xa4bebb
+    assert p.muted == 0x416068
+    assert p.selection == 0x345361
+    assert p.accent == 0xff6745
+    assert p.accent_bright == blend(0xff6745, 0xebf4ee, 30u32)
+    assert p.red == 0xff6847
+    assert p.green == 0x84f3b4
+}
+
+test "missing keys keep the blood colours" {
+    let p = parse_theme("accent = \"#00FF80\"  # mint\n  background=\"#112233\"\n")
+    let blood = Palette.blood()
+    assert p.accent == 0x00ff80
+    assert p.background == 0x112233
+    assert p.surface == blood.surface
+    assert p.foreground == blood.foreground
+    assert p.muted == blood.muted
+}
+
+test "a garbage file gives the blood palette" {
+    let p = parse_theme("[[[\n\x01 = = =\naccent = red\nbackground = \"#12\"\nforeground = \"#zzzzzz\"\nmuted \"#123456\"\naccents = \"#123456\"\n…\n")
+    assert p == Palette.blood()
+    assert parse_theme("") == Palette.blood()
+}
+
+test "a missing theme file gives the blood palette" {
+    provide { std.sys.MemFs } {
+        assert load_theme("nowhere/colors.toml") == Palette.blood()
+        std.sys.write_text("colors.toml", "accent = \"#010203\"")?
+        assert load_theme("colors.toml").accent == 0x010203
+    }
+}
+
+test "the theme lives under the home directory's state folder" {
+    assert theme_path("/home/x") == "/home/x/.local/state/omarchy/current/theme/colors.toml"
+}
+
+test "the UI commands are parsed apart from the engine's" {
+    assert parse_ui_command("settings\n") == .Some(.Settings)
+    assert parse_ui_command(" reload-theme ") == .Some(.ReloadTheme)
+    assert parse_ui_command("status") == .None
+    assert parse_command("settings") == .None
+    assert Reply.line(.Done { what: "settings" }) == "ok settings"
+}

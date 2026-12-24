@@ -1,0 +1,36 @@
+namespace slugtale
+
+/// A stand-in model: the three bytes "abc" and their published SHA-256.
+priv fn abc_spec() -> ModelSpec {
+    ModelSpec {
+        file_name: "abc.gguf",
+        len: 3,
+        sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    }
+}
+
+priv fn verdict(path: str) -> str needs { std.sys.Fs } {
+    try { check_model(abc_spec(), path)?; "ok" } catch { e => e.message() }
+}
+
+test "the right file passes" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("m", "abc")?
+        assert verdict("m") == "ok"
+    }
+}
+
+test "a missing model, a wrong size and wrong contents are each named" {
+    provide { std.sys.MemFs } {
+        assert verdict("gone") == "model not found: gone (download it there or pass --model PATH)"
+        std.sys.write_text("short", "ab")?
+        assert verdict("short") == "wrong model size: short is 2 bytes, expected 3"
+        std.sys.write_text("other", "abd")?
+        assert verdict("other").starts_with("wrong model contents: other has sha256 ")
+    }
+}
+
+test "the default path is under the home directory's data folder" {
+    assert default_model_path("/home/u", parakeet_spec())
+        == "/home/u/.local/share/slugtale/models/parakeet-tdt-0.6b-v2-Q8_0.gguf"
+}

@@ -1,0 +1,248 @@
+/// The engine's side effects, each behind a service so tests and --dry-run can stand in.
+namespace slugtale
+
+@derive(std.Eq, std.Show)
+pub struct SideEffectError { message: str }
+
+pub service Mic {
+    /// Sends `Input.Audio` to `out` until a message arrives on `stop` or `stop` closes. Audio is
+    /// 16 kHz mono f32. Does not send CaptureEnded.
+    fn record(stop: std.sync.Channel<CaptureControl>, out: std.sync.Channel<Input>) fails { SideEffectError };
+}
+
+@derive(std.Eq, Copy)
+pub enum CaptureControl {
+    Start,
+    Stop,
+}
+
+pub service Output {
+    /// Puts `text` in front of the user.
+    fn deliver(text: str) fails { SideEffectError };
+}
+
+pub service Notifier {
+    fn notify(message: str);
+}
+
+pub service Events {
+    fn publish(event: EngineEvent);
+}
+
+/// Hands over `samples` at once, then waits to be stopped.
+pub layer FileMic(samples: Vec<f32>): Mic {
+    fn record(stop: std.sync.Channel<CaptureControl>, out: std.sync.Channel<Input>) fails { SideEffectError } {
+        let _ = out.send(.Audio { samples: samples.clone() })
+        try { let _ = stop.recv()? } catch { std.sync.ChannelClosed {} => () }
+    }
+}
+
+/// Signed 16-bit little-endian bytes as f32, carrying a split sample to the next call.
+pub fn pcm16_to_f32(bytes: [u8], mut carry: Option<u8>) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(bytes.len() / 2 + 1)
+    for i in 0..bytes.len() {
+        match carry {
+            .None => carry = .Some(bytes[i]),
+            .Some(low) => {
+                let raw = low.to_u64() + bytes[i].to_u64() * 256
+                let value = if raw >= 32768 { raw.to_i64() - 65536 } else { raw.to_i64() }
+                out.push(value.to_f32() / 32768.0f32)
+                carry = .None
+            },
+        }
+    }
+    out
+}
+
+/// Audio still in PipeWire's buffer when the key is released is kept for this long.
+priv const TAIL_NS: u64 = 60_000_000
+
+priv fn argv(words: [str]) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = []
+    for word in words {
+        out.push(std.bytes.Bytes.from_vec(std.bytes.of_str(word)))
+    }
+    out
+}
+
+/// Reads for at most 20 ms and forwards what arrived, adding to `total` bytes. False once the pipe
+/// is at its end.
+priv fn forward(mut child: std.sys.ReadPipeChild, mut carry: Option<u8>, out: std.sync.Channel<Input>, mut total: u64) -> bool
+needs { std.sys.Process }
+{
+    let chunk = std.bytes.Bytes.new()
+    try {
+        if std.sys.ReadPipeChild.read_within(mut child, mut chunk, 20_000_000)? == 0 { return false }
+        total += chunk.len()
+    } catch {
+        std.sys.IoError { kind, .. } => return kind == std.sys.IoKind.TimedOut,
+    }
+    let samples = pcm16_to_f32(chunk.view_of(), mut carry)
+    let _ = out.send(.Audio { samples })
+    true
+}
+
+priv fn stop_requested(stop: std.sync.Channel<CaptureControl>) -> bool {
+    match stop.try_recv() {
+        .Ok(_) => true,
+        .Err(why) => !(why is .Empty),
+    }
+}
+
+/// The default microphone through PipeWire.
+pub layer PwRecordMic: Mic needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    fn record(stop: std.sync.Channel<CaptureControl>, out: std.sync.Channel<Input>) fails { SideEffectError } {
+        // --raw matters: without it pw-record writes a Sun .au header and big-endian samples.
+        // stdbuf matters too: pw-record buffers stdout in 4 KiB blocks (128 ms), which would delay
+        // the level meter and lose the end of the speech when the process is killed.
+        let command = std.sys.RawCommand.new(argv([
+            "stdbuf", "-o0", "pw-record", "--raw", "--rate", "16000", "--channels", "1", "--format", "s16",
+            "--latency", "20ms", "-",
+        ]))
+        let options = std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+        }
+        let child = try { std.sys.spawn_stdout_raw(command, options)? } catch {
+            std.sys.IoError { kind, .. } => fail SideEffectError { message: "cannot run pw-record: ${kind.message()}" },
+        }
+        let carry: Option<u8> = .None
+        let alive = true
+        let total = 0u64
+        while alive && !stop_requested(stop) {
+            alive = forward(mut child, mut carry, out, mut total)
+        }
+        let deadline = std.sys.Clock.now() + TAIL_NS
+        while alive && std.sys.Clock.now() < deadline {
+            alive = forward(mut child, mut carry, out, mut total)
+        }
+        std.sys.ReadPipeChild.abort(move child)
+        std.sys.Stdio.eprintln("slugtale: pw-record delivered $total bytes")
+        if !alive { fail SideEffectError { message: "pw-record stopped unexpectedly" } }
+    }
+}
+
+/// Reads until the pipe ends or says nothing for two seconds.
+priv fn read_to_end(mut child: std.sys.ReadPipeChild, mut out: std.bytes.Bytes) needs { std.sys.Process } {
+    try { while std.sys.ReadPipeChild.read_within(mut child, mut out, 2_000_000_000)? > 0 {} } catch {
+        std.sys.IoError { .. } => (),
+    }
+}
+
+/// The file of the system's bold monospace font, from fontconfig; empty when it cannot say.
+pub fn bold_mono_font() -> str needs { std.sys.Process } {
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Inherit, stderr: .Null, own_group: false, reset_sigpipe: true,
+    }
+    let out = std.bytes.Bytes.new()
+    try {
+        let command = std.sys.RawCommand.new(argv(["fc-match", "--format=%{file}", "monospace:bold"]))
+        let child = std.sys.spawn_stdout_raw(command, options)?
+        read_to_end(mut child, mut out)
+        std.sys.ReadPipeChild.abort(move child)
+    } catch {
+        std.sys.IoError { .. } => return "",
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Runs a tool, writing `input` to its stdin.
+priv fn feed(words: [str], input: str) needs { std.sys.Process } fails { SideEffectError } {
+    let program: str = words[0].clone()
+    let options = std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true,
+    }
+    let exit = try {
+        let child = std.sys.spawn_stdin_raw(std.sys.RawCommand.new(argv(words)), options)?
+        try { std.sys.PipeChild.write_all(mut child, std.bytes.of_str(input).view_of())? } catch {
+            std.sys.IoError { .. } => std.sys.PipeChild.close_stdin(mut child),
+        }
+        std.sys.PipeChild.close_exit(move child)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail SideEffectError { message: "cannot run $program: ${kind.message()}" },
+    }
+    match exit {
+        .Code { code } => if code != 0 { fail SideEffectError { message: "$program exited with $code" } },
+        _ => fail SideEffectError { message: "$program was killed" },
+    }
+}
+
+/// Copies to the Wayland clipboard, then types into the focused window. Copying first means the
+/// text survives a failed typing. The text goes over stdin so it never shows in the process list.
+pub layer WaylandOutput: Output needs { std.sys.Process } {
+    fn deliver(text: str) fails { SideEffectError } {
+        let copied: Option<str> = try { feed(["wl-copy"], text)?; .None } catch {
+            SideEffectError { message } => .Some(message),
+        }
+        feed(["wtype", "-"], text)?
+        if copied is .Some(message) { fail SideEffectError { message: message.clone() } }
+    }
+}
+
+/// --dry-run: says what would have been typed.
+pub layer DryRunOutput: Output needs { std.sys.Stdio } {
+    fn deliver(text: str) fails { SideEffectError } {
+        std.sys.Stdio.eprintln("slugtale: dry run, would type: $text")
+    }
+}
+
+pub layer DesktopNotifier: Notifier needs { std.sys.Process, std.sys.Stdio } {
+    fn notify(message: str) {
+        std.sys.Stdio.eprintln("slugtale: $message")
+        let options = std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true,
+        }
+        try {
+            let _ = std.sys.run_raw_inherit(std.sys.RawCommand.new(argv(["notify-send", "--", "Slugtale", message.clone()])), options)?
+        } catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("slugtale: notify-send failed"),
+        }
+    }
+}
+
+pub layer LogNotifier: Notifier needs { std.sys.Stdio } {
+    fn notify(message: str) { std.sys.Stdio.eprintln("slugtale: $message") }
+}
+
+/// Events go to stderr. Levels are too frequent to log.
+priv fn log_event(event: EngineEvent) needs { std.sys.Stdio } {
+    match event {
+        .StateChanged { state } => std.sys.Stdio.eprintln("slugtale: ${state.name()}"),
+        .Level { .. } => (),
+        .Transcript { text } => std.sys.Stdio.eprintln("slugtale: transcript ready (${std.text.char_count(text)} chars)"),
+        .Skipped { reason } => std.sys.Stdio.eprintln("slugtale: skipped: $reason"),
+        // The notifier logs failures.
+        .Failed { .. } => (),
+    }
+}
+
+/// What the UI task hears about, from the engine and the socket.
+pub enum UiEvent {
+    Engine { event: EngineEvent },
+    OpenSettings,
+    ReloadTheme,
+}
+
+/// Queues `event` and writes a byte to `wake`, which the main thread's poll watches.
+pub fn post_ui(events: std.sync.Channel<UiEvent>, wake: std.os.Fd, move event: UiEvent) needs { std.sys.Net } {
+    let _ = events.send(move event)
+    wake_up(wake)
+}
+
+/// Writes one byte to a wake pipe. A full pipe already has a wake-up waiting, so a failed write
+/// is ignored.
+pub fn wake_up(wake: std.os.Fd) needs { std.sys.Net } {
+    try { std.sys.Net.send(wake, std.bytes.of_str("."))? } catch { std.sys.IoError { .. } => () }
+}
+
+/// Logs like LogEvents and, when a UI or tray is listening (`live`), passes each event on.
+pub layer UiEvents(live: bool, events: std.sync.Channel<UiEvent>, wake: std.os.Fd): Events needs { std.sys.Stdio, std.sys.Net } {
+    fn publish(event: EngineEvent) {
+        log_event(event)
+        if live { post_ui(events, wake, .Engine { event: event.clone() }) }
+    }
+}
+
+/// Puts `text` on the clipboard.
+pub fn copy_text(text: str) needs { std.sys.Process } fails { SideEffectError } {
+    feed(["wl-copy"], text)?
+}

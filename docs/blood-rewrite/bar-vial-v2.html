@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Slugtale dictation bar: blood vial</title>
+<style>
+  .wrap { font-family: var(--font-sans, system-ui, sans-serif); color: var(--foreground, #eee); }
+  .controls { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 12px; font-size: 13px; }
+  .controls .grp { display: flex; flex-wrap: wrap; gap: 4px; margin-right: 10px; align-items: center; }
+  .controls button { font: inherit; font-size: 12px; padding: 4px 9px; border-radius: 6px; cursor: pointer;
+    border: 1px solid var(--border, #444); background: var(--secondary, #222); color: var(--foreground, #eee); }
+  .controls button.on { background: var(--primary, #d4142c); color: var(--primary-foreground, #fff); border-color: transparent; }
+  .controls .lbl { color: var(--muted-foreground, #707980); margin-right: 2px; }
+  .stage { border-radius: var(--radius, 10px); padding: 16px; position: relative; overflow: hidden; margin-bottom: 12px; }
+  .stage .cap-l { position: absolute; top: 8px; left: 12px; font: 11px var(--font-mono, monospace); color: #cfd8dc; opacity: .7; }
+  .live { display: flex; flex-direction: column; align-items: center; gap: 12px; padding-top: 14px; }
+
+  .stage { container-type:inline-size; background:var(--bg); color:var(--fg); }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr)); gap:18px; }
+  .cell { display:grid; justify-items:center; gap:4px; }
+  .nm, .size { font:12px monospace; opacity:.8; }
+  .z3,.z1,.z15 { width:min(100%,248px); }
+  .z3 { width:min(100%,645px); }
+  .z15 { width:min(100%,310px); }
+  canvas { display:block; width:100%; transition:opacity 160ms, transform 310ms cubic-bezier(.2,1.45,.4,1); }
+  .hidden { opacity:0; transform:translateY(7px); transition:opacity 140ms, transform 150ms ease-in; }
+  .note { font:13px/1.5 system-ui; color:var(--muted-foreground,#717980); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="controls">
+    <div class="grp"><span class="lbl">Theme</span>
+      <button data-theme="longwave" class="on">Longwave</button><button data-theme="blood">Blood</button></div>
+    <div class="grp"><span class="lbl">Live</span>
+      <button data-pin="loop" class="on">Loop</button><button data-pin="recording">Recording</button>
+      <button data-pin="transcribing">Transcribing</button><button data-pin="typed">Typed</button>
+      <button data-pin="skipped">Skipped</button><button data-pin="failed">Failed</button></div>
+  </div>
+
+  <div class="stage" id="liveStage"><div class="cap-l" id="liveState">recording</div>
+    <div class="live"><div class="z3" id="liveBig"></div><div class="z1" id="liveSmall"></div>
+      <div class="size">248 × 56 px · shown enlarged and actual size</div></div>
+  </div>
+
+  <div class="stage" id="gridStage"><div class="grid" id="grid"></div></div>
+  <p class="note">Select a result to replay its transition. The lower samples stay in their labelled states.</p>
+</div>
+<script>
+const themes = {
+  longwave: {bg:'#07141b', fg:'#ebf4ee', muted:'#416068', tint:'#345361', cap:'#ff6745'},
+  blood: {bg:'#0d0406', fg:'#f3e6e8', muted:'#87505a', tint:'#54202b', cap:'#d4142c'}
+};
+let theme = themes.longwave, mode = 'loop', start = 0;
+const outcomes = ['typed','skipped','failed'];
+const labels = {recording:'REC', transcribing:'ANALYSING', typed:'TYPED', skipped:'NO SPEECH', failed:'FAILED'};
+
+function mount(host) {
+  const canvas = document.createElement('canvas');
+  canvas.width = 248*4;
+  canvas.height = 56*4;
+  host.append(canvas);
+  const ctx = canvas.getContext('2d');
+  ctx.scale(4,4);
+  return ctx;
+}
+const live = ['liveBig','liveSmall'].map(id => mount(document.getElementById(id)));
+const samples = Object.keys(labels).map(state => {
+  const cell = document.createElement('div');
+  cell.className = 'cell';
+  cell.innerHTML = '<div class="z15"></div><div class="nm">'+state+'</div>';
+  document.getElementById('grid').append(cell);
+  return {state,ctx:mount(cell.firstChild)};
+});
+
+function draw(c, state, time, t, h, velocity, lift) {
+  const {bg,fg,muted,tint,cap} = theme;
+  const rec = state==='recording', scan = state==='transcribing', typed = state==='typed', fail = state==='failed';
+  const white='#ffffff', dark='#08030a', red='#d4142c', bright='#ff3b4e';
+  function box(x,y,w,b,r,color,alpha=1) {
+    c.globalAlpha=alpha;
+    c.beginPath(); c.roundRect(x,y,w,b,r); c.fillStyle=color; c.fill();
+  }
+  function path(points,color,width=0,alpha=1) {
+    c.globalAlpha=alpha; c.beginPath();
+    for(const [x,y] of points) c.lineTo(x,y);
+    if(width) { c.strokeStyle=color; c.lineWidth=width; c.stroke(); }
+    else { c.fillStyle=color; c.fill(); }
+  }
+  c.clearRect(0,0,248,56);
+  c.lineCap='round'; c.lineJoin='round';
+  // The outer wall, air gap and 28 px bore share a rounded heel.
+  box(5,15,202,36,[18,3,3,18],muted);
+  box(6,16,201,34,[17,2,2,17],fg,.57);
+  box(7,17,200,32,[16,2,2,16],tint);
+  box(9,19,197,28,[14,0,0,14],bg);
+  c.save(); c.clip();
+  box(9,19,197,28,0,tint,.45);
+  box(9,39,197,8,0,fg,.06);
+  const tilt = Math.max(-2.6,Math.min(2.6,velocity*.022));
+  const wave = rec ? .4+h*.043 : scan ? .42 : 0;
+  function surface(x) {
+    const edge = Math.max(0,1-Math.min(x-9,206-x)/8);
+    return 47-h + Math.min(1,h/4)*(tilt*(x-144)/60 - 3*edge*edge +
+      wave*(Math.sin(x*.096+t*6)+.42*Math.sin(x*.21-t*8)));
+  }
+  if(h>.1) {
+    const top = Array.from({length:198},(_,i)=>[9+i,surface(9+i)]);
+    c.save();
+    path([...top,[206,48],[9,48]],'#a00920'); c.clip();
+    path([...top.map(([x,y])=>[x,y+3]),...top.slice().reverse()],red);
+    box(8,39,200,9,0,'#7a0716',.72);
+    box(8,44,200,4,0,'#490310',.65);
+    path(top,bright,1.8);
+    if(rec) for(let i=0;i<6;i++) {
+      const age=(t*(.7+i*.07)+i*.39)%1;
+      const x=108+i*16+Math.sin(t*5+i)*1.4, y=47-age*22, r=[1.5,.95,1.1,1.8,.85,1.2][i];
+      if(y-r<surface(x)+.6) continue;
+      box(x-r,y-r,r*2,r*2,r,'#ff8290',.65);
+      box(x-r+.35,y-r+.65,r*1.45,r*1.45,r,'#820419');
+      box(x-.55,y-r,.95,.65,.3,white,.75);
+    }
+    c.restore();
+  }
+  if(scan || (typed && time<.45)) {
+    const x=92+150*(scan ? (time% .74)/.74 : time/.45);
+    for(const [offset,w,a] of [[-30,32,.1],[-13,15,.17],[0,2,.65]]) {
+      const u=x+offset;
+      path([[u,19],[u+w,19],[u+w-12,47],[u-12,47]],fg,0,a);
+    }
+    if(typed) box(9,19,197,28,0,white,.32*Math.max(0,1-Math.abs(time-.2)/.16));
+  }
+  box(194,18,12,30,2,dark,.55);
+  box(9,19,198,3,0,fg,.13);
+  box(17,21,172,1.5,1,white,.38);
+  box(21,44,168,1,1,fg,.24);
+  path([[12,29],[14,25],[17,23]],white,1.7,.6);
+  for(let i=0;i<=12;i++) box(108+i*6.5,23,1,i%3===0?7:3.5,.5,fg,.78);
+  if(fail) {
+    path([[151,18],[144,31],[149,35],[139,48]],fg,1.2,.9);
+    path([[144,31],[136,33],[132,30]],fg,.85,.8);
+    path([[149,35],[159,32],[164,34]],fg,.85,.8);
+  }
+  c.restore();
+  box(23,16,167,1,1,fg,.7);
+  box(31,48,149,1,.5,fg,.43);
+
+  // Printed paper with a folded edge and a short specimen code.
+  const ink=fail?'#aa081e':bg;
+  box(19,21,81,25,2,dark,.48);
+  box(19,21,81,24,2,fail?'#ffd6da':'#f3eee1');
+  box(19,42,81,3,[0,0,2,2],ink,.14);
+  if(fail) box(19,21,4,24,[2,0,0,2],red);
+  for(const x of [90,92,93,96]) box(x,25,1,15,0,ink,.65);
+  c.globalAlpha=1; c.fillStyle=ink; c.textAlign='center';
+  c.font='bold 12px monospace';
+  const seconds=Math.floor(time);
+  if(!rec) c.font='bold 11px monospace';
+  const text=rec ? Math.floor(seconds/60)+':'+String(seconds%60).padStart(2,'0') : labels[state];
+  c.fillText(text,rec||typed||fail?60:54,37);
+  if(rec) box(30,29,7,7,4,red,.78+.22*Math.cos(t*5));
+  if(typed) path([[27,32],[30,35],[36,29]],ink,2);
+  if(fail) { box(27,27,2,7,1,ink); box(27,35,2,2,1,ink); }
+
+  // Stalk roots sit behind the stopper lip.
+  const blink = typed ? Math.min(1,Math.abs(time-.23)/.085) : 1;
+  for(const sign of [-1,1]) {
+    const x=221+sign*12-(scan?2:0), y=7.5-lift*2.8;
+    path([[221+sign*6,16],[221+sign*8,11],[x,y]],red,3);
+    const r=3.9*blink+.45;
+    box(x-4.4,y-r,8.8,r*2,5,bright);
+    if(blink>.45) {
+      const px=x-(scan?1.65:.35), py=y+(scan?1:.1);
+      box(px-2,py-2,4,4,2,'#490310');
+      box(px-1.6,py-1.8,1.6,1.6,1,white);
+    }
+  }
+  box(198,14,11,38,3,muted);
+  box(199,16,3,34,1,fg,.55);
+  box(203,14,5,38,1,dark,.6);
+  box(206,12,33,42,[3,7,7,3],cap);
+  box(206,40,33,14,[0,0,7,3],dark,.17);
+  box(207,48,31,6,[0,0,6,3],dark,.24);
+  box(206,12,5,42,2,dark,.23);
+  box(205,12,4,42,2,cap);
+  box(205,15,4,4,1,white,.44);
+  for(let x=212;x<236;x+=4) {
+    box(x,15,2,35,1,dark,.28);
+    box(x+2,16,1,30,1,white,.2);
+  }
+  box(211,16,26,4,2,white,.28);
+  box(212,13,22,1,1,white,.45);
+}
+
+function speech(t) {
+  if(Math.sin(t*1.8)<-.65) return .025;
+  return Math.max(0,Math.min(1,.32+.32*Math.sin(t*7)+.24*Math.sin(t*3)+.1*Math.cos(t*32)));
+}
+function phase(elapsed) {
+  if(mode!=='loop') return [mode,elapsed];
+  const s=elapsed%7, result=outcomes[Math.floor(elapsed/7)%3];
+  if(s<4.2) return ['recording',s];
+  if(s<5.5) return ['transcribing',s-4.2];
+  return [result,s-5.5,s>6.5];
+}
+function motion() { return {h:14,v:0,lift:0}; }
+const main=motion(), sample=motion();
+function advance(m,state,t,dt) {
+  const level=speech(Math.floor(t/.03)*.03);
+  const target=state==='recording'?5+21*level:state==='transcribing'?15:state==='typed'?32:0;
+  m.lift+=((state==='recording' && level>.08 ? 1:0)-m.lift)*dt*4;
+  const speed=state==='recording'?19:16;
+  for(let i=0;i<4;i++) {
+    m.v+=((target-m.h)*speed*speed-1.34*speed*m.v)*dt/4;
+    m.h+=m.v*dt/4;
+  }
+}
+function frame(ms) {
+  const t=ms/1000, dt=Math.min(.05,t-last);
+  last=t;
+  const [state,time,hidden]=phase(t-start);
+  if(hidden && time>1.18) Object.assign(main,{h:4,v:0,lift:0});
+  else advance(main,state,t,dt);
+  for(const c of live) {
+    c.canvas.classList.toggle('hidden',!!hidden);
+    draw(c,state,time,t,main.h,main.v,main.lift);
+  }
+  document.getElementById('liveState').textContent=hidden?'idle':state;
+  advance(sample,'recording',t,dt);
+  for(const s of samples) {
+    const m=s.state==='recording'?sample:{h:s.state==='typed'?32:s.state==='transcribing'?15:0,v:0,lift:0};
+    draw(s.ctx,s.state,outcomes.includes(s.state)?1:t,t,m.h,m.v,m.lift);
+  }
+  requestAnimationFrame(frame);
+}
+function select(button) {
+  const key=button.dataset.theme?'theme':'pin';
+  for(const b of document.querySelectorAll('[data-'+key+']')) {
+    b.classList.toggle('on',b===button);
+    b.setAttribute('aria-pressed',String(b===button));
+  }
+  if(key==='theme') {
+    theme=themes[button.dataset.theme];
+    for(const stage of document.querySelectorAll('.stage')) {
+      stage.style.setProperty('--bg',theme.bg);
+      stage.style.setProperty('--fg',theme.fg);
+    }
+  } else {
+    mode=button.dataset.pin;
+    start=performance.now()/1000;
+    if(outcomes.includes(mode)) Object.assign(main,motion());
+  }
+}
+for(const b of document.querySelectorAll('button')) {
+  b.onclick=()=>select(b);
+  if(b.classList.contains('on')) select(b);
+}
+let last=performance.now()/1000;
+frame(last*1000);
+</script>
+</body>
+</html>

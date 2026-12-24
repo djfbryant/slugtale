@@ -1,0 +1,280 @@
+/// What the dictation bar shows, worked out from engine events: the phase, the liquid's spring,
+/// and the enter and exit fade. Pure: time comes in as arguments. vial.blood draws it.
+namespace slugtale
+
+/// How long Typed, No speech and Failed stay before the vial leaves.
+pub const FLASH_NS: u64 = 1_000_000_000
+/// The exit: opacity over 140 ms, the drop over 150 ms.
+pub const EXIT_NS: u64 = 150_000_000
+/// Bubbles outlast the last voiced reading by this much, so they do not flicker between syllables.
+pub const VOICE_HOLD_NS: u64 = 150_000_000
+/// How far below its place the vial starts and ends, in points.
+pub const DROP: f32 = 7.0
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Outcome {
+    Typed,
+    Skipped,
+    Failed,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum BarPhase {
+    Hidden,
+    Recording { since_ns: u64 },
+    Transcribing { since_ns: u64 },
+    Flash { outcome: Outcome, since_ns: u64 },
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum VialState {
+    Recording,
+    Transcribing,
+    Typed,
+    Skipped,
+    Failed,
+}
+
+/// Everything the drawing needs for one frame.
+@derive(Copy)
+pub struct Vial {
+    state: VialState,
+    /// Seconds since `state` began.
+    time: f32,
+    /// A running clock in seconds, for the waves and bubbles.
+    clock: f32,
+    /// Height of the liquid above the bore's floor, in points; above 28 it is brim full.
+    fill: f32,
+    /// Its speed, which tilts the surface.
+    speed: f32,
+    /// How far the eye-stalks are raised, 0..1.
+    lift: f32,
+    /// The microphone hears a voice.
+    voiced: bool,
+    /// Opacity of the whole vial while it enters and leaves.
+    alpha: f32,
+    /// How far it is below its place.
+    drop: f32,
+}
+
+pub struct BarModel {
+    phase: BarPhase = BarPhase.Hidden,
+    /// The latest voice level, 0..1.
+    level: f32 = 0.0,
+    voiced_until_ns: u64 = 0,
+    fill: f32 = 14.0,
+    speed: f32 = 0.0,
+    lift: f32 = 0.0,
+    /// The time the spring has been stepped to.
+    now_ns: u64 = 0,
+    entered_ns: u64 = 0,
+    leaving_ns: Option<u64> = .None,
+    /// Opacity and drop when the enter or exit under way began.
+    from_alpha: f32 = 0.0,
+    from_drop: f32 = 7.0,
+}
+
+pub fn BarModel.new() -> BarModel {
+    BarModel { phase: .Hidden }
+}
+
+pub fn BarModel.visible(m: BarModel) -> bool {
+    !(m.phase is .Hidden)
+}
+
+/// One coordinate of the Bézier from 0 to 1 with control points `a` and `b`.
+priv fn bezier_at(a: f32, b: f32, s: f32) -> f32 {
+    let u = 1.0f32 - s
+    3.0f32 * u * u * s * a + 3.0f32 * u * s * s * b + s * s * s
+}
+
+/// CSS `cubic-bezier(x1, y1, x2, y2)` at time `x`, both ends clamped.
+pub fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, x: f32) -> f32 {
+    if x <= 0.0f32 { return 0.0 }
+    if x >= 1.0f32 { return 1.0 }
+    let low = 0.0f32
+    let high = 1.0f32
+    for _ in 0..20 {
+        let mid = (low + high) * 0.5f32
+        if bezier_at(x1, x2, mid) < x { low = mid } else { high = mid }
+    }
+    bezier_at(y1, y2, (low + high) * 0.5f32)
+}
+
+/// How far `now` is through `duration` from `since`, 0..1 and beyond.
+priv fn progress(now: u64, since: u64, duration_ms: u64) -> f32 {
+    let elapsed = if now > since { now - since } else { 0u64 }
+    (elapsed / 1_000).to_f32() / (duration_ms * 1_000).to_f32()
+}
+
+/// Opacity and drop at the model's time, following the mockup's CSS transitions.
+pub fn BarModel.presence(m: BarModel) -> (f32, f32) {
+    match m.leaving_ns {
+        .Some(since) => {
+            let fade = cubic_bezier(0.25, 0.1, 0.25, 1.0, progress(m.now_ns, since, 140))
+            let fall = cubic_bezier(0.42, 0.0, 1.0, 1.0, progress(m.now_ns, since, 150))
+            (m.from_alpha * (1.0f32 - fade), m.from_drop + (DROP - m.from_drop) * fall)
+        },
+        .None => {
+            let fade = cubic_bezier(0.25, 0.1, 0.25, 1.0, progress(m.now_ns, m.entered_ns, 160))
+            // Overshoots: the vial rises a little past its place and settles.
+            let rise = cubic_bezier(0.2, 1.45, 0.4, 1.0, progress(m.now_ns, m.entered_ns, 310))
+            (m.from_alpha + (1.0f32 - m.from_alpha) * fade, m.from_drop * (1.0f32 - rise))
+        },
+    }
+}
+
+priv fn BarModel.enter(mut m: BarModel) {
+    if m.visible() && m.leaving_ns is .None { return }
+    let (alpha, drop) = if m.visible() { m.presence() } else { (0.0f32, DROP) }
+    m.from_alpha = alpha
+    m.from_drop = drop
+    m.entered_ns = m.now_ns
+    m.leaving_ns = .None
+}
+
+priv fn BarModel.leave(mut m: BarModel) {
+    if !m.visible() || m.leaving_ns is .Some(_) { return }
+    let (alpha, drop) = m.presence()
+    m.from_alpha = alpha
+    m.from_drop = drop
+    m.leaving_ns = .Some(m.now_ns)
+}
+
+/// Where the liquid is heading.
+priv fn BarModel.target(m: BarModel) -> f32 {
+    match m.phase {
+        .Hidden => 0.0,
+        .Recording { .. } => if m.leaving_ns is .None { 5.0f32 + 21.0f32 * m.level } else { 0.0f32 },
+        .Transcribing { .. } => if m.leaving_ns is .None { 15.0 } else { 0.0 },
+        .Flash { outcome, .. } => if outcome == Outcome.Typed { 32.0 } else { 0.0 },
+    }
+}
+
+/// Steps the spring and the eye-stalks up to `now_ns`. A gap longer than 50 ms counts as 50 ms.
+priv fn BarModel.step(mut m: BarModel, now_ns: u64) {
+    if now_ns <= m.now_ns { return }
+    let gap = std.num.min<u64>(now_ns - m.now_ns, 50_000_000)
+    m.now_ns = now_ns
+    if !m.visible() { return }
+    let dt = (gap / 1_000).to_f32() / 1_000_000.0f32
+    let recording = m.phase is .Recording
+    let raised = if recording && m.level > VOICE_LEVEL { 1.0f32 } else { 0.0f32 }
+    m.lift += (raised - m.lift) * dt * 4.0f32
+    let stiffness = if recording { 19.0f32 } else { 16.0f32 }
+    let target = m.target()
+    for _ in 0..4 {
+        m.speed += ((target - m.fill) * stiffness * stiffness - 1.34f32 * stiffness * m.speed) * dt / 4.0f32
+        m.fill += m.speed * dt / 4.0f32
+    }
+}
+
+/// The start of `text`, at most `max` characters, with an ellipsis when cut.
+pub fn shorten(text: str, max: u64) -> str {
+    if std.text.char_count(text) <= max { return text.clone() }
+    let bytes = std.bytes.of_str(text)
+    let cut = 0u64
+    let seen = 0u64
+    while cut < bytes.len() {
+        // Count only the first byte of each UTF-8 sequence.
+        if bytes[cut] < 128u8 || bytes[cut] >= 192u8 {
+            if seen + 1 >= max { break }
+            seen += 1
+        }
+        cut += 1
+    }
+    let kept: str = std.text.from_utf8_lossy(bytes[0..cut])
+    "${kept.trim()}…"
+}
+
+priv fn failed_flash(m: BarModel) -> bool {
+    match m.phase {
+        .Flash { outcome, .. } => outcome == Outcome.Failed && m.leaving_ns is .None,
+        _ => false,
+    }
+}
+
+priv fn BarModel.flash(mut m: BarModel, outcome: Outcome) {
+    m.enter()
+    m.phase = .Flash { outcome, since_ns: m.now_ns }
+}
+
+priv fn BarModel.start_recording(mut m: BarModel) {
+    // From hidden the liquid starts low and sloshes up; otherwise it carries on from where it is.
+    if !m.visible() {
+        m.fill = 4.0
+        m.speed = 0.0
+        m.lift = 0.0
+    }
+    m.level = 0.0
+    m.voiced_until_ns = 0
+    m.enter()
+    m.phase = .Recording { since_ns: m.now_ns }
+}
+
+pub fn BarModel.apply(mut m: BarModel, event: EngineEvent, now_ns: u64) {
+    m.tick(now_ns)
+    match event {
+        .StateChanged { state } => match state {
+            .Recording => m.start_recording(),
+            .Transcribing => {
+                m.enter()
+                m.phase = .Transcribing { since_ns: m.now_ns }
+            },
+            // A flash outlives the return to idle; anything else is over.
+            .Idle => if !(m.phase is .Flash) { m.leave() },
+        },
+        .Level { level } => if m.phase is .Recording {
+            m.level = std.f32.min(std.f32.max(level, 0.0f32), 1.0f32)
+            if is_voice_level(level) { m.voiced_until_ns = m.now_ns + VOICE_HOLD_NS }
+        },
+        .Transcript { .. } => m.flash(.Typed),
+        .Skipped { .. } => if !failed_flash(m) { m.flash(.Skipped) },
+        // Delivery can fail after "Typed" was shown, so a failure replaces it.
+        .Failed { .. } => m.flash(.Failed),
+    }
+}
+
+/// Moves to `now_ns`: steps the spring, starts the exit when a flash is over, and hides.
+pub fn BarModel.tick(mut m: BarModel, now_ns: u64) {
+    m.step(now_ns)
+    if m.phase is .Flash { since_ns, .. } {
+        if m.now_ns >= since_ns + FLASH_NS { m.leave() }
+    }
+    if m.leaving_ns is .Some(since) {
+        if m.now_ns >= since + EXIT_NS {
+            m.phase = .Hidden
+            m.leaving_ns = .None
+        }
+    }
+}
+
+priv fn seconds_since(now: u64, since: u64) -> f32 {
+    (if now > since { (now - since) / 1_000_000 } else { 0u64 }).to_f32() / 1_000.0f32
+}
+
+/// The frame to draw at the model's time.
+pub fn BarModel.frame(m: BarModel) -> Vial {
+    let (state, since) = match m.phase {
+        .Hidden => (VialState.Recording, m.now_ns),
+        .Recording { since_ns } => (VialState.Recording, since_ns),
+        .Transcribing { since_ns } => (VialState.Transcribing, since_ns),
+        .Flash { outcome, since_ns } => (match outcome {
+            .Typed => VialState.Typed,
+            .Skipped => VialState.Skipped,
+            .Failed => VialState.Failed,
+        }, since_ns),
+    }
+    let (alpha, drop) = m.presence()
+    Vial {
+        state,
+        time: seconds_since(m.now_ns, since),
+        clock: ((m.now_ns / 1_000_000) % 1_000_000).to_f32() / 1_000.0f32,
+        fill: m.fill,
+        speed: m.speed,
+        lift: m.lift,
+        voiced: m.now_ns < m.voiced_until_ns,
+        alpha,
+        drop,
+    }
+}

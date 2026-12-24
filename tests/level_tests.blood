@@ -1,0 +1,42 @@
+namespace slugtale
+
+priv fn close_to(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.0001f32 }
+
+test "the noise floor and below read as zero" {
+    assert voice_level_from_rms(0.0f32) == 0.0f32
+    assert voice_level_from_rms(0.005f32) == 0.0f32
+    assert voice_level_from_rms(NOISE_FLOOR) == 0.0f32
+}
+
+test "the ceiling and above read as one" {
+    assert voice_level_from_rms(SPEECH_CEILING) == 1.0f32
+    assert voice_level_from_rms(1.0f32) == 1.0f32
+}
+
+test "the curve between them is a square root" {
+    // A quarter of the way from floor to ceiling reads as a half.
+    assert close_to(voice_level_from_rms(0.054f32), 0.5f32)
+    assert close_to(voice_level_from_rms(0.096f32), 0.7071f32)
+}
+
+test "speech is strictly above the threshold" {
+    assert !is_voice_level(VOICE_LEVEL)
+    assert !is_voice_level(0.079f32)
+    assert is_voice_level(0.0801f32)
+}
+
+test "rms of a constant signal is its magnitude" {
+    assert close_to(rms([0.5f32, -0.5f32, 0.5f32, -0.5f32]), 0.5f32)
+    assert rms([]) == 0.0f32
+}
+
+test "16-bit little-endian samples decode, even split between reads" {
+    let carry: Option<u8> = .None
+    let first = pcm16_to_f32([0u8, 64u8, 0u8], mut carry)
+    assert first.len() == 1
+    assert first[0] == 0.5f32
+    let second = pcm16_to_f32([128u8, 255u8, 127u8], mut carry)
+    assert second.len() == 2
+    assert second[0] == -1.0f32
+    assert close_to(second[1], 0.99997f32)
+}

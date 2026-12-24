@@ -1,0 +1,51 @@
+namespace slugtale
+
+priv fn tone(rate: u32, len: u64) -> Vec<f32> {
+    let step = 2.0f64 * 3.14159265358979 * 440.0 / rate.to_f64()
+    let out: Vec<f32> = Vec.with_capacity(len)
+    for i in 0..len {
+        out.push((0.5 * std.f64.sin(step * i.to_f64())).to_f32())
+    }
+    out
+}
+
+priv fn peak(samples: [f32], from: u64, to: u64) -> f32 {
+    let top = 0.0f32
+    for i in from..to {
+        let v = std.f32.abs(samples[i])
+        if v > top { top = v }
+    }
+    top
+}
+
+test "a 16 kHz WAV is decoded without resampling" {
+    let data = audio.encode_wav_mono_f32(tone(16000, 1600).view_of(), 16000)?
+    let out = decode_wav_16k(data.view_of())?
+    assert out.len() == 1600
+    assert out[100] == tone(16000, 1600)[100]
+}
+
+test "a 48 kHz WAV is resampled to 16 kHz" {
+    let data = audio.encode_wav_mono_i16(tone(48000, 48000).view_of(), 48000)?
+    let out = decode_wav_16k(data.view_of())?
+    assert out.len() == 16000
+    let level = peak(out.view_of(), 1000, 15000)
+    assert level > 0.45f32 && level < 0.55f32
+}
+
+test "stereo is averaged to mono" {
+    let data = audio.encode_wav_pcm16([16384i16, 0i16, 16384i16, 0i16], 16000, 2)?
+    let out = decode_wav_16k(data.view_of())?
+    assert out.len() == 2
+    assert out[0] > 0.24f32 && out[0] < 0.26f32
+}
+
+priv fn refused(data: [u8]) -> bool {
+    try { let _ = decode_wav_16k(data)?; false } catch { WavError { .. } => true }
+}
+
+test "bytes that are not a WAV, or a WAV with no audio, are refused" {
+    assert refused(std.bytes.of_str("not a wav").view_of())
+    let empty = audio.encode_wav_mono_i16([], 16000)?
+    assert refused(empty.view_of())
+}

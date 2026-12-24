@@ -15,53 +15,55 @@ Set `SLUGTALE_ISSUE_NUMBER` to the actual issue number returned by GitHub. Prese
 
 Do not commit or push unless the user asks. When handing off, report changed files, checks, issue status, and any unfinished work.
 
-## Desktop verification
+## Build and test
 
-Before verifying a user-facing Slugtale change, read [.agents/skills/verify-slugtale/SKILL.md](.agents/skills/verify-slugtale/SKILL.md) and the relevant feature guides. The skill is shared across agents in this repository. It remains a draft until its blocked native UI proof passes. Report that limit accurately.
+[README.md](README.md) lists the requirements and first-time setup. `native/transcribe/` is not in git, so run `native/setup.sh vulkan` once before the first check, and again after rebuilding transcribe.cpp.
 
-## Non-Interactive Shell Commands
-
-**ALWAYS use non-interactive flags** with file operations to avoid hanging on confirmation prompts.
-
-Shell commands like `cp`, `mv`, and `rm` may be aliased to include `-i` (interactive) mode on some systems, causing the agent to hang indefinitely waiting for y/n input.
-
-**Use these forms instead:**
-```bash
-# Force overwrite without prompting
-cp -f source dest           # NOT: cp source dest
-mv -f source dest           # NOT: mv source dest
-rm -f file                  # NOT: rm file
-
-# For recursive operations
-rm -rf directory            # NOT: rm -r directory
-cp -rf source dest          # NOT: cp -r source dest
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+export BLOOD_CC="$PWD/tools/ui-cc"   # required for check, test and build
+native/setup.sh vulkan
+blood check
+blood test                           # no model, microphone or desktop needed
+blood build slugtale.main -o ./slugtale
 ```
 
-**Other commands that may prompt:**
-- `scp` - use `-o BatchMode=yes` for non-interactive
-- `ssh` - use `-o BatchMode=yes` to fail instead of prompting
-- `apt-get` - use `-y` flag
-- `brew` - use `HOMEBREW_NO_AUTO_UPDATE=1` env var
+`tools/ui-cc` drops one Clang flag so that Blood's `pkg/ui` compiles. The Blood toolchain is pinned at 0.0.22 and fetched packages are pinned in `package.lock`. Each test times out after 30 s.
 
-## Project Checks
+## Layout
 
-Use npm scripts for checks instead of bare `cargo ...` commands:
+One Blood package at the repo root.
 
-```bash
-npm test                    # frontend tests, then Rust unit tests
-npm run test:rust           # Rust-only tests via scripts/run-cargo.js
-npm run test:whisper-build  # compile the Whisper runtime (CI runs this on Windows)
-```
+| Path | Holds |
+| --- | --- |
+| `package.blood` | Dependencies and the native link |
+| `*.blood` | The app: engine, runtime, services, daemon, CLI, UI |
+| `tests/` | Blood tests |
+| `native/` | The only C (`shim.c`) and the transcribe.cpp install script |
+| `tools/ui-cc` | The `BLOOD_CC` wrapper |
+| `assets/`, `contrib/` | Logo; systemd unit, Hyprland snippets, desktop entry, Omarchy backend scripts |
+| `docs/` | ADRs, research, and rewrite notes in `docs/blood-rewrite/` |
 
-Frontend tests live in `tests/` as `*.test.mjs`; `npm test` discovers them from
-that directory, so a test placed elsewhere is silently skipped. Rust unit tests
-live in a `#[cfg(test)] mod tests` in the module they cover — a module gated to
-one platform must test from inside itself, since `lib.rs` cannot reach it.
+## Conventions
 
-The runner looks for Cargo on `PATH`, then at `$HOME/.cargo/bin/cargo`. If
-Cargo is installed somewhere else, set `CARGO=/path/to/cargo`.
+- Use the vocabulary in [CONTEXT.md](CONTEXT.md) in code and test names.
+- `native/` holds mechanical shims only. Rules and decisions stay in Blood.
+- Put side effects behind a `service` with a `layer`, and give tests a fake (see `services.blood`, `transcriber.blood`). Tests never load the real model.
+- Keep `engine.blood` pure: inputs in, effects out.
+- Render tests draw headlessly and write PNGs to `docs/blood-rewrite/m3/`. `blood test` rewrites them.
+- Audio and transcripts never leave the machine (ADR-0001). Do not add a network path for them.
 
-Every cargo invocation through these scripts has a hard wall-clock cap
-(default 10 minutes) that kills the entire cargo process tree, so a hung
-test or build cannot exhaust the machine. Override per run with
-`SLUGTALE_CARGO_TIMEOUT=<seconds>`, or `SLUGTALE_CARGO_TIMEOUT=0` to disable.
+## Verification
+
+The user runs Slugtale on this desktop. While verifying:
+
+- Never open windows on the user's display, and never restart or stop their `slugtale.service`.
+- Check the UI in a headless nested compositor, as [m3-notes.md](docs/blood-rewrite/m3-notes.md) describes.
+- Run your own daemon on its own socket: set `SLUGTALE_SOCKET` for both the daemon and its clients.
+- Use `--dry-run` so nothing is typed, copied or notified, and `--audio-file WAV` in place of the microphone.
+
+State what you checked headlessly and what still needs a check on the real session.
+
+## Non-interactive shell commands
+
+`cp`, `mv` and `rm` may be aliased to prompt, which hangs an agent. Use `cp -f`, `mv -f`, `rm -f` (`-rf` for directories). Use `-o BatchMode=yes` with `ssh` and `scp`.

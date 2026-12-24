@@ -1,0 +1,10 @@
+#!/bin/bash
+# Use as BLOOD_CC to build this package. Blood 0.0.22 compiles fetched packages with inline
+# assembly disabled, but pkg/ui's Linux host names the desktop libraries it links (Wayland, wgpu,
+# FreeType, ...) with an inline-asm `.deplibs` record. This drops that one flag and changes
+# nothing else. The fetched packages are pinned by hash in package.lock.
+args=()
+for arg in "$@"; do
+    [[ $arg == -fno-gnu-inline-asm ]] || args+=("$arg")
+done
+exec clang "${args[@]}"

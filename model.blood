@@ -1,0 +1,81 @@
+/// Where the speech model lives and the check it must pass before it is loaded.
+namespace slugtale
+
+/// The exact file a model must be.
+pub struct ModelSpec {
+    file_name: str,
+    len: u64,
+    sha256: str,
+}
+
+pub fn parakeet_spec() -> ModelSpec {
+    ModelSpec {
+        file_name: "parakeet-tdt-0.6b-v2-Q8_0.gguf",
+        len: 729_574_912,
+        sha256: "f0d0e99cebb6d3b83f1f7069b82b5d3c2e39a54545b0da039cb4bafd9c4e5caa",
+    }
+}
+
+pub fn default_model_path(home: str, spec: ModelSpec) -> str {
+    "$home/.local/share/slugtale/models/${spec.file_name}"
+}
+
+@derive(std.Eq, std.Show)
+pub enum ModelError {
+    Missing { path: str },
+    Unreadable { path: str },
+    WrongSize { path: str, want: u64, got: u64 },
+    WrongDigest { path: str, got: str },
+}
+
+pub fn ModelError.message(e: ModelError) -> str {
+    match e {
+        .Missing { path } => "model not found: $path (download it there or pass --model PATH)",
+        .Unreadable { path } => "cannot read the model: $path",
+        .WrongSize { path, want, got } => "wrong model size: $path is $got bytes, expected $want",
+        .WrongDigest { path, got } => "wrong model contents: $path has sha256 $got",
+    }
+}
+
+pub fn check_model(spec: ModelSpec, path: str) -> () needs { std.sys.Fs } fails { ModelError } {
+    let stat = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound { fail ModelError.Missing { path: path.clone() } }
+            fail ModelError.Unreadable { path: path.clone() }
+        },
+    }
+    if stat.len != spec.len {
+        fail ModelError.WrongSize { path: path.clone(), want: spec.len, got: stat.len }
+    }
+    let digest = try { file_sha256(path)? } catch {
+        std.sys.IoError { .. } => fail ModelError.Unreadable { path: path.clone() },
+        std.Malformed { .. } => fail ModelError.Unreadable { path: path.clone() },
+    }
+    if digest != spec.sha256 {
+        fail ModelError.WrongDigest { path: path.clone(), got: digest }
+    }
+}
+
+/// Streams the file, so a model is never held in memory twice.
+priv fn file_sha256(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let hasher = std.crypto.Sha256.new()
+    let chunk = std.bytes.Bytes.with_capacity(1_048_576)
+    let at: u64 = 0
+    while true {
+        chunk.clear()
+        let n = std.sys.Fs.read_at(fd, at, 1_048_576, mut chunk)?
+        if n == 0 { break }
+        hasher.update(chunk.view_of())
+        at += n
+    }
+    let digest = hasher.finish()
+    let text = std.bytes.Bytes.new()
+    for i in 0..32 {
+        text.push_hex(digest[i].to_u64(), 2, std.enc.Case.Lower)
+    }
+    text.to_str()?
+}

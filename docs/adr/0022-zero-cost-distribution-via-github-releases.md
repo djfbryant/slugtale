@@ -1,5 +1,7 @@
 # Zero-cost distribution through GitHub Releases
 
+> Superseded by ADR-0029 (Blood rewrite).
+
 ADR-0022 supersedes ADR-0020. Slugtale ships packaged apps, starting with macOS.
 The project does not require a paid signing account or paid CI.
 

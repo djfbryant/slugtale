@@ -1,0 +1,307 @@
+/// `slugtale daemon`: the socket server in front of the engine tasks, and its clients.
+namespace slugtale
+
+@derive(std.Eq, std.Show)
+pub struct DaemonError { message: str }
+
+/// `$SLUGTALE_SOCKET` when set, so a second daemon can run beside the installed one.
+pub fn socket_path() -> str needs { std.sys.Env } fails { DaemonError } {
+    let named = std.sys.Env.var("SLUGTALE_SOCKET") ?? ""
+    if named != "" { return named.clone() }
+    let dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    if dir == "" { fail DaemonError { message: "XDG_RUNTIME_DIR is not set" } }
+    "$dir/slugtale.sock"
+}
+
+/// One line from a connected socket: up to the newline, end of stream, or `limit` bytes.
+priv fn read_line(conn: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let buffer = std.bytes.Bytes.new()
+    while buffer.len() < 256 {
+        if std.sys.Net.recv(conn, mut buffer)? == 0 { break }
+        if buffer.view_of()[buffer.len() - 1] == 10u8 { break }
+    }
+    try { buffer.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv const CLIENT_WAIT_NS: u64 = 1_000_000_000
+
+/// Sends the request line `wire` to the daemon at `path` and returns its reply line.
+pub fn request(path: str, wire: str) -> str
+needs { std.sys.Unix, std.sys.Net }
+fails { DaemonError }
+{
+    let conn = try { std.sys.Unix.connect(path)? } catch {
+        std.sys.IoError { .. } => fail DaemonError { message: "no daemon is running (start one with `slugtale daemon`)" },
+    }
+    defer std.sys.Net.close_quiet(move conn)
+    let line = try {
+        std.sys.Net.send(conn, std.bytes.of_str("$wire\n").view_of())?
+        read_line(conn)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail DaemonError { message: "lost the daemon: ${kind.message()}" },
+    }
+    line.trim().clone()
+}
+
+/// The client subcommands: print the reply; exit 1 when there is no daemon or it refuses.
+priv fn send_line(wire: str) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net } {
+    let reply = try { request(socket_path()?, wire)? } catch {
+        DaemonError { message } => return complain(message),
+    }
+    try { std.sys.Stdio.write_out("$reply\n")? } catch { std.sys.IoError { .. } => return 1 }
+    if is_error_reply(reply) { 1 } else { 0 }
+}
+
+pub fn client(command: Command) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net } {
+    send_line(command.wire())
+}
+
+pub fn ui_client(command: UiCommand) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net } {
+    send_line(command.wire())
+}
+
+/// Whether something accepts connections at `path`.
+priv fn answers(path: str) -> bool needs { std.sys.Unix, std.sys.Net } {
+    try {
+        let conn = std.sys.Unix.connect(path)?
+        std.sys.Net.close_quiet(move conn)
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Refuses when another daemon answers; otherwise removes a socket left by a dead one.
+pub fn claim_socket(path: str) needs { std.sys.Unix, std.sys.Net, std.sys.Fs } fails { DaemonError } {
+    if answers(path) { fail DaemonError { message: "a daemon is already running on $path" } }
+    try { std.sys.Fs.remove(path)? } catch {
+        std.sys.IoError { kind, .. } => if kind != std.sys.IoKind.NotFound {
+            fail DaemonError { message: "cannot remove the stale socket $path: ${kind.message()}" }
+        },
+    }
+}
+
+/// A request line from a client, or `None` when it has not finished one within a second.
+priv fn read_request(conn: std.os.Fd) -> Option<str>
+needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
+fails { std.sys.IoError }
+{
+    let poller = std.sys.Poll.open()?
+    defer close_poller(mut poller)
+    std.sys.Poll.register_fd(mut poller, conn.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let buffer = std.bytes.Bytes.new()
+    let events: Vec<std.sys.PollEvent> = []
+    let deadline = std.sys.Clock.now() + CLIENT_WAIT_NS
+    while buffer.len() < 256 {
+        let now = std.sys.Clock.now()
+        if now >= deadline { return .None }
+        events.clear()
+        if std.sys.Poll.wait(mut poller, mut events, .Some(deadline - now))? == 0 { continue }
+        if std.sys.Net.recv(conn, mut buffer)? == 0 { break }
+        if buffer.view_of()[buffer.len() - 1] == 10u8 { break }
+    }
+    .Some(try { buffer.to_str()? } catch { std.Malformed { .. } => "not text" })
+}
+
+priv fn close_poller(mut poller: std.sys.Poller) needs { std.sys.Poll, std.sys.Stdio } {
+    try { std.sys.Poll.close(mut poller)? } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("slugtale: poll close: ${kind.message()}"),
+    }
+}
+
+/// Passes a UI request on, when this daemon has a UI.
+priv fn ask_ui(command: UiCommand, live: bool, events: std.sync.Channel<UiEvent>, wake: std.os.Fd) -> Reply
+needs { std.sys.Net }
+{
+    if !live { return .Refused { reason: "the daemon has no UI" } }
+    post_ui(events, wake, match command {
+        .Settings => .OpenSettings,
+        .ReloadTheme => .ReloadTheme,
+    })
+    .Done { what: command.wire() }
+}
+
+/// Runs one command, from a client or the tray. Only the socket task calls this: the engine has
+/// one reply channel.
+priv fn perform_request(
+    request: Request,
+    inbox: std.sync.Channel<Input>,
+    replies: std.sync.Channel<Reply>,
+    live: bool,
+    events: std.sync.Channel<UiEvent>,
+    wake: std.os.Fd,
+) -> Reply
+needs { std.sys.Net }
+{
+    match request {
+        .Ui { command } => ask_ui(command, live, events, wake),
+        .Engine { command } => {
+            let _ = inbox.send(.Command { command })
+            try { replies.recv()? } catch {
+                std.sync.ChannelClosed {} => .Refused { reason: "shutting down" },
+            }
+        },
+    }
+}
+
+/// Empties a wake pipe.
+pub fn drain(wake: std.os.Fd) needs { std.sys.Net } {
+    let sink = std.bytes.Bytes.new()
+    try {
+        while std.sys.Net.recv(wake, mut sink)? > 0 { sink.clear() }
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+}
+
+/// Answers one client.
+priv fn serve_one(
+    move conn: std.os.Fd,
+    inbox: std.sync.Channel<Input>,
+    replies: std.sync.Channel<Reply>,
+    live: bool,
+    events: std.sync.Channel<UiEvent>,
+    wake: std.os.Fd,
+)
+needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
+{
+    defer std.sys.Net.close_quiet(move conn)
+    try {
+        let request = read_request(conn)?
+        if request is .None {
+            std.sys.Stdio.eprintln("slugtale: client sent no command")
+            return
+        }
+        // Connected and left, as another daemon's liveness probe does.
+        if (request ?? "") == "" { return }
+        let reply: Reply = match parse_command(request ?? "") {
+            .None => match parse_ui_command(request ?? "") {
+                .None => .Refused { reason: "unknown command" },
+                .Some(command) => perform_request(.Ui { command }, inbox, replies, live, events, wake),
+            },
+            .Some(command) => perform_request(.Engine { command }, inbox, replies, live, events, wake),
+        }
+        std.sys.Net.send(conn, std.bytes.of_str("${reply.line()}\n").view_of())?
+    } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("slugtale: client: ${kind.message()}"),
+    }
+}
+
+/// Accepts clients, and takes the tray's `requests` when `asked` is readable, until a byte
+/// arrives on `stop`.
+priv fn accept_loop(
+    listener: std.os.Fd,
+    stop: std.os.Fd,
+    requests: std.sync.Channel<Request>,
+    asked: std.os.Fd,
+    inbox: std.sync.Channel<Input>,
+    replies: std.sync.Channel<Reply>,
+    live: bool,
+    events: std.sync.Channel<UiEvent>,
+    wake: std.os.Fd,
+)
+needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
+fails { std.sys.IoError }
+{
+    let poller = std.sys.Poll.open()?
+    defer close_poller(mut poller)
+    let readable = std.sys.Interest.of(.Readable)
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 1 }, readable)?
+    std.sys.Poll.register_fd(mut poller, stop.borrow(), std.sys.Token { raw: 2 }, readable)?
+    std.sys.Poll.register_fd(mut poller, asked.borrow(), std.sys.Token { raw: 3 }, readable)?
+    let ready: Vec<std.sys.PollEvent> = []
+    let running = true
+    while running {
+        ready.clear()
+        let _ = std.sys.Poll.wait(mut poller, mut ready, .None)?
+        for i in 0..ready.len() {
+            if ready[i].token.raw == 2 { running = false }
+        }
+        for i in 0..ready.len() {
+            if running && ready[i].token.raw == 1 {
+                serve_one(std.sys.Unix.accept(listener)?, inbox, replies, live, events, wake)
+            }
+            if running && ready[i].token.raw == 3 {
+                drain(asked)
+                loop {
+                    match requests.try_recv() {
+                        .Ok(request) => {
+                            let reply = perform_request(request, inbox, replies, live, events, wake)
+                            if is_error_reply(reply.line()) {
+                                std.sys.Stdio.eprintln("slugtale: tray: ${reply.line()}")
+                            }
+                        },
+                        .Err(_) => break,
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The socket task: serves until the main thread writes to `control`. If it cannot go on, it
+/// writes to `control` itself, which tells the main thread to shut the daemon down.
+pub fn serve(
+    listener: std.os.Fd,
+    control: std.os.Fd,
+    requests: std.sync.Channel<Request>,
+    asked: std.os.Fd,
+    inbox: std.sync.Channel<Input>,
+    replies: std.sync.Channel<Reply>,
+    live: bool,
+    events: std.sync.Channel<UiEvent>,
+    wake: std.os.Fd,
+)
+needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
+{
+    try { accept_loop(listener, control, requests, asked, inbox, replies, live, events, wake)? } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("slugtale: socket: ${kind.message()}")
+            try { std.sys.Net.send(control, std.bytes.of_str("!"))? } catch { std.sys.IoError { .. } => () }
+        },
+    }
+}
+
+/// Passes queued engine events on to the tray. The rest of the queue is for a UI, which has
+/// stopped or never started.
+priv fn tray_events(mut tray: Tray, events: std.sync.Channel<UiEvent>) needs { TrayBus, std.sys.Clock } {
+    loop {
+        match events.try_recv() {
+            .Ok(message) => match move message {
+                .Engine { event } => tray.event(event, std.sys.Clock.now()),
+                .OpenSettings => (),
+                .ReloadTheme => (),
+            },
+            .Err(_) => break,
+        }
+    }
+}
+
+/// Blocks until a signal arrives, the socket task gives up, or the tray says Quit. Meanwhile it
+/// keeps the tray up to date: `events_woken` is written after each event sent to `events`.
+pub fn wait_for_stop(
+    signals: std.sys.SignalWatcher,
+    control: std.os.Fd,
+    mut tray: Tray,
+    events: std.sync.Channel<UiEvent>,
+    events_woken: std.os.Fd,
+    requests: std.sync.Channel<Request>,
+    tray_wake: std.os.Fd,
+)
+needs { TrayBus, std.sys.Net, std.sys.Clock, std.sys.Signals, std.sys.Stdio }
+{
+    let signal_fd = match std.sys.Signals.poll_fd(signals) {
+        .Some(fd) => fd.raw_fd(),
+        .None => -1,
+    }
+    loop {
+        tray_events(mut tray, events)
+        tray.tick(std.sys.Clock.now())
+        if tray.pump(requests, tray_wake) { break }
+        let fds: Vec<i32> = [control.borrow().raw_fd(), signal_fd, events_woken.borrow().raw_fd(), tray.fd]
+        let timeout = if tray.model.attention_until == 0 { -1i32 } else { 500i32 }
+        let ready = TrayBus.poll(fds.view_of(), timeout)
+        if ready & 3 != 0 { break }
+        drain(events_woken)
+    }
+}
